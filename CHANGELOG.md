@@ -5,6 +5,19 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **Option 2 finds ParsAvan again.** `probe_pars_avan` asked the manifest for one
+  filename and trusted it, so a stale entry such as `14.3.0` (a file that no
+  longer exists) produced `[FAIL] ... Reachable - Not Found`. The new
+  `pars_avan_resolve_package` PROBES every candidate newest-first, with the
+  newest official build as the last resort, and returns the first that answers
+  200. A renamed file falls through instead of failing the whole mirror.
+- **OSC 52 payload is never wrapped.** `base64` breaks at 76 columns by default;
+  a 103-character URL became two lines with a newline inside the payload, which
+  terminals silently discard — indistinguishable from "clipboard unsupported".
+  The copy now uses `base64 -w 0`, and the URL is still printed in full.
+
 ### Changed
 
 - **Every ParsAvan package name is dynamic now.** The patch-less

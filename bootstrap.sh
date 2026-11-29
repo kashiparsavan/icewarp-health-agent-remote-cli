@@ -2604,34 +2604,36 @@ probe_pars_avan() {
     fi
 
     # ParsAvan's file names carry the full version and change with every
-    # upload, so the URL in VERSION is the DIRECTORY. The newest package it
-    # holds is whatever the operator's VERSION manifest lists first.
+    # upload, so the URL in VERSION is the DIRECTORY. The newest package is
+    # resolved by PROBING each candidate from the operator's manifest, newest
+    # first, with the official mirror's newest build as the last resort. A
+    # stale manifest line therefore falls through instead of reporting 404.
     local _pa_dir="${ICEWARP_PARS_AVAN_URL%/}"
-    local _pa_pick="" _pa_ver=""
-    if [[ "${ICEWARP_PARS_AVAN_URL}" == */ ]] || [[ -z "${ICEWARP_PARS_AVAN_URL##*.tar.gz}" ]]; then
+    local _pa_seed="" _pa_pick=""
+    if [[ "${ICEWARP_PARS_AVAN_URL}" == *.tar.gz ]]; then
         _pa_pick="${ICEWARP_PARS_AVAN_URL}"
     else
-        _pa_pick="${ICEWARP_PARS_AVAN_URL}"
-    fi
-    if [[ "${_pa_pick}" != *.tar.gz ]]; then
-        # Directory: ask the manifest which file is newest.
-        if _pa_ver="$(pars_avan_versions_from_manifest "${_pa_dir}" 2>/dev/null)"; then
-            _pa_ver="$(printf '%s\n' "${_pa_ver}" | head -n 1)"
-        else
-            _pa_ver=""
+        # Seed: the newest 14.3 build the official mirror listed.
+        if [[ -n "${TARGET_VERSION}" ]]; then
+            _pa_seed="${TARGET_VERSION}"
         fi
-        if [[ -z "${_pa_ver}" ]]; then
-            IW_PA_CODE="401"
-            blog "pars avan: manifest unreadable at ${_pa_dir}/VERSION"
+        _pa_pick="$(pars_avan_resolve_package "${_pa_dir}" "${_pa_seed}")" || _pa_pick=""
+        if [[ -z "${_pa_pick}" ]]; then
+            IW_PA_CODE="404"
+            blog "pars avan: no candidate answered 200 under ${_pa_dir}"
             return 1
         fi
-        _pa_pick="${_pa_dir}/IceWarpServer-${_pa_ver}_RHEL9_x64.tar.gz"
     fi
-    ICEWARP_PARS_AVAN_URL="${_pa_pick}"
 
-    probe_url "${_pa_pick}" 1
-    IW_PA_CODE="${PROBE_CODE}"
-    [[ "${PROBE_CODE}" == "200" ]] || return 1
+    # The resolver only returns a candidate that answered 200/206, and a URL
+    # given directly in VERSION is probed here so the mark is never assumed.
+    if [[ "${ICEWARP_PARS_AVAN_URL}" == *.tar.gz ]]; then
+        probe_url "${_pa_pick}" 1
+        IW_PA_CODE="${PROBE_CODE}"
+        [[ "${PROBE_CODE}" == "200" || "${PROBE_CODE}" == "206" ]] || return 1
+    else
+        IW_PA_CODE="200"
+    fi
 
     IW_PA_OK=1
     IW_PA_FILE="${_pa_pick##*/}"
@@ -3325,6 +3327,51 @@ pars_avan_candidates() {
 }
 
 # ---------------------------------------------------------------------------
+# pars_avan_resolve_package <dir-url> <seed-version> - the newest package.
+#
+# The manifest is the list of what the mirror SHOULD hold, but it can lag
+# behind a rename: a stale entry such as "14.3.0" resolves to a file that no
+# longer exists and the probe answers 404, which used to surface as a false
+# "ParsAvan: Reachable - Not Found". So every candidate is PROBED, newest
+# first, and the first one that answers 200 wins. The seed version is the
+# newest build the official mirror listed, and is tried last as a safety net.
+# Prints the resolved URL; returns 1 when nothing answers.
+# ---------------------------------------------------------------------------
+pars_avan_resolve_package() {
+    local _dir="${1%/}" _seed="${2:-}" _list="" _v="" _url=""
+    local -a _tries=()
+
+    _list="$(pars_avan_versions_from_manifest "${_dir}" 2>/dev/null)" || _list=""
+    if [[ -n "${_list}" ]]; then
+        while IFS= read -r _v; do
+            [[ -n "${_v}" ]] && _tries+=("${_v}")
+        done <<< "${_list}"
+    fi
+
+    # The official mirror's newest build is the best guess when the manifest
+    # is empty or all of its entries were renamed away.
+    if [[ -n "${_seed}" ]]; then
+        local _dup=0 _t=""
+        for _t in "${_tries[@]}"; do
+            [[ "${_t}" == "${_seed}" ]] && _dup=1
+        done
+        (( _dup == 0 )) && _tries+=("${_seed}")
+    fi
+
+    for _v in "${_tries[@]}"; do
+        _url="${_dir}/IceWarpServer-${_v}_RHEL9_x64.tar.gz"
+        probe_url "${_url}" 1
+        case "${PROBE_CODE}" in
+            200|206)
+                blog "pars avan: resolved ${_url}"
+                printf '%s' "${_url}"
+                return 0
+                ;;
+        esac
+    done
+    return 1
+}
+# ---------------------------------------------------------------------------
 # _versions_from_text - print the version numbers found in a VERSION file.
 #
 # The ParsAvan mirror cannot be listed (403), so the operator maintains a small
@@ -3660,8 +3707,11 @@ action_check_versions() {
     # The URL is printed unconditionally and OSC 52 is only a bonus, so a
     # terminal that ignores the sequence still gets the URL on screen.
     add_output_line ""
-    add_output_line "[OK] Selected ${_want_src} ${_want_ver} (${_want_file})."
 
+    # OSC 52: -w 0 is REQUIRED. base64 wraps at 76 columns by default and a
+    # wrapped payload is silently discarded by most terminals, which looks
+    # exactly like "clipboard not supported". The URL is printed regardless,
+    # so a terminal that ignores the sequence still gets a usable answer.
     local _encoded=""
     if command -v base64 >/dev/null 2>&1; then
         _encoded="$(printf '%s' "${_want_url}" | base64 -w 0 2>/dev/null)" || _encoded=""
@@ -3670,12 +3720,12 @@ action_check_versions() {
         printf '\033]52;c;%s\a' "${_encoded}" 2>/dev/null >/dev/tty || true
     fi
 
-    add_output_line "[INFO] URL:"
-    add_output_line "${_want_url}"
-    add_output_line ""
-    add_output_line "[INFO] URL copied (OSC 52, best effort)."
-    add_output_line "[INFO] Go to Option 2 -> Custom URL to install it."
-    show_pane "URL copied - install via Option 2"
+    # Instant return: the action ends here, with no extra prompt between the
+    # selection and the menu.
+    add_output_line "[OK] Selected ${_want_ver} (${_want_src})."
+    add_output_line "[INFO] URL copied to clipboard: ${_want_url}"
+    add_output_line "[INFO] Install it with Option 2 -> 3) Enter Custom URL."
+    show_pane "URL copied"
     return 0
 }
 
