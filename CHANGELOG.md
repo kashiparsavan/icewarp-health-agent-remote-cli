@@ -5,7 +5,29 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
-### Added
+### Changed
+
+- **Every ParsAvan package name is dynamic now.** The patch-less
+  `IceWarpServer-14.3.0_RHEL9_x64.tar.gz` was renamed upstream and no longer
+  exists, so every hardcoded reference to it is gone: the probe list, the default
+  `ICEWARP_PARS_AVAN_URL` (which now points at the directory), the `(Latest)`
+  tag and the special-case sort key. `VERSION` carries the source directory;
+  the operator's manifest says which files are in it.
+- **Option 1 is a browser only.** Selecting a row copies the URL (OSC 52, best
+  effort) and prints it, then returns to the menu with
+  "[INFO] Go to Option 2 -> Custom URL to install it." It never calls the
+  installer, so a package cannot be installed from a listing view that hides the
+  branch check and the download prompt. The `IW_PRESET_PKG` shortcut and its
+  guard in `update_agent` were removed with it.
+- **The ParsAvan table comes only from the VERSION manifest.** Each listed
+  version is probed as `IceWarpServer-<version>_RHEL9_x64.tar.gz`; 200 is listed
+  with the version read from inside the archive, 404 is skipped. The fixed-name
+  probe and the previous-patch guessing are gone. When the manifest is
+  unreadable the table is empty and says why, instead of inventing names.
+- **Option 2 resolves its ParsAvan package from the manifest too.**
+  `probe_pars_avan` takes the newest manifest entry when
+  `ICEWARP_PARS_AVAN_URL` is a directory, so the installer no longer depends on
+  a filename that may have been renamed.
 
 - **The ParsAvan build list comes from its VERSION file.**
   `.../source/VERSION` is the operator-maintained manifest; when it is readable
