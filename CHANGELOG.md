@@ -7,6 +7,25 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Added
 
+- **The ParsAvan build list comes from its VERSION file.**
+  `.../source/VERSION` is the operator-maintained manifest; when it is readable
+  (Basic Auth required, HTTP 401 otherwise) each version listed becomes an exact
+  `IceWarpServer-<version>_RHEL9_x64.tar.gz` probe and appears in the ParsAvan
+  table. The parser is deliberately tolerant: bare versions, `KEY="value"`
+  lines, full filenames, comments, blank lines, CRLF, a UTF-8 BOM and a 401 HTML
+  page are all handled, and only real dotted versions are emitted. A version that
+  is listed but not uploaded (404) is skipped silently, so a stale line cannot
+  break the table. When the manifest is absent or unreadable the previous
+  behaviour (fixed name + the two previous patch levels) is used unchanged.
+
+### Fixed
+
+- **"Invalid selection" no longer rejects a valid row number.** The accepted
+  maximum was carried in its own variable while the rows lived in an array, so
+  the two could drift apart and a 6-row table could reject "6". The bound is now
+  derived from the row array itself (`${#_ord[@]}`), both for the prompt text
+  and for the range check, so they cannot disagree.
+
 - **Installing straight from "Check available versions".** Selecting a row now
   hands the package URL to the installer directly instead of asking the operator
   to paste it from the terminal clipboard. OSC 52 is a request the terminal may

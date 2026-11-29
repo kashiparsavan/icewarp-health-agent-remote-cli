@@ -3342,6 +3342,66 @@ pars_avan_candidates() {
 }
 
 # ---------------------------------------------------------------------------
+# _versions_from_text - print the version numbers found in a VERSION file.
+#
+# The ParsAvan mirror cannot be listed (403), so the operator maintains a small
+# VERSION file next to the packages instead. It is parsed TOLERANTLY because the
+# exact shape is the operator's choice, and every one of these must work:
+#   14.3.0.14                      bare list, one per line
+#   ICEWARP_TARGET="14.3.0.14"     KEY=value, quoted or bare
+#   IceWarpServer-14.3.0.14_RHEL9_x64.tar.gz   full filenames
+# Comments (#), blank lines, duplicates and an HTML 401 page are all handled.
+# Only a real dotted version is emitted; anything else is ignored.
+# ---------------------------------------------------------------------------
+_versions_from_text() {
+    local _line="" _v=""
+    while IFS= read -r _line || [[ -n "${_line}" ]]; do
+        # Strip CR (a Windows-edited VERSION file) and a UTF-8 BOM.
+        _line="${_line%$'\r'}"
+        _line="${_line#${_line%%[!$'\xef\xbb\xbf']*}}"
+        # A comment or an HTML page is not data.
+        case "${_line}" in
+            \#*|'<'+'*'|'') continue ;;
+        esac
+        # Take the FIRST dotted version on the line: that also turns
+        # IceWarpServer-14.3.0.14_RHEL9_x64.tar.gz and KEY="14.3.0.14"
+        # into the same answer, and cannot pick up a trailing date.
+        _v="$(printf '%s' "${_line}" \
+             | grep -oE '[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?' | head -n 1)"
+        [[ -n "${_v}" ]] || continue
+        printf '%s\n' "${_v}"
+    done
+}
+
+# ---------------------------------------------------------------------------
+# pars_avan_versions_from_manifest <source-dir-url> - the authoritative list.
+# Returns non-zero when the manifest is absent, unreadable or empty, which is
+# the signal for the caller to fall back to probing fixed names.
+# ---------------------------------------------------------------------------
+pars_avan_versions_from_manifest() {
+    local _dir="${1%/}" _body="" _out=""
+    local _url="${_dir}/VERSION"
+
+    if command -v curl >/dev/null 2>&1; then
+        _body="$(curl -sL --http0.9 --max-time 20 -A 'Mozilla/5.0' \
+                    -u "${AUTH_USER}:${AUTH_PASS}" "${_url}" 2>/dev/null)"
+    fi
+    if [[ -z "${_body}" ]] && command -v wget >/dev/null 2>&1; then
+        _body="$(wget -q -O - --timeout=20 \
+                    --user="${AUTH_USER}" --password="${AUTH_PASS}" \
+                    "${_url}" 2>/dev/null)"
+    fi
+    [[ -n "${_body}" ]] || return 1
+    # A 401/403 page is not a manifest.
+    printf '%s' "${_body}" | grep -qiE '401 Unauthorized|403 Forbidden|^<!DOCTYPE|<html' && return 1
+
+    _out="$(printf '%s\n' "${_body}" | _versions_from_text | sort -uVr)"
+    [[ -n "${_out}" ]] || return 1
+    printf '%s\n' "${_out}"
+    return 0
+}
+
+# ---------------------------------------------------------------------------
 # _http_code_of <url> [auth] - print the HTTP status the server returns.
 # Tells "the mirror refuses listings" (403) apart from "the file is there but
 # needs credentials" (401 -> 200). Only a 1-byte range is requested.
@@ -3467,37 +3527,85 @@ action_check_versions() {
     fi
 
     if (( _cred_ok == 1 )); then
-        # Seed: newest 14.3 from the official listing, else the version inside
-        # the fixed package itself.
-        if [[ -z "${_best}" ]]; then
-            add_output_line "[INFO] Official listing unavailable - reading the fixed ParsAvan package instead."
-            _best="$(archive_exact_version "${_pa_pkg}" 1)" || _best=""
+        # Idea 1: the operator-maintained VERSION file lists the exact builds.
+        # It is authoritative when present, so no guessing is needed at all.
+        local _manifest=""
+        if _manifest="$(pars_avan_versions_from_manifest "${_pa_dir}")"; then
+            add_output_line "[OK] ParsAvan: VERSION manifest lists $(printf '%s\n' "${_manifest}" | grep -c .) build(s)."
+        else
+            _manifest=""
+            add_output_line "[INFO] ParsAvan VERSION manifest not readable - probing known names instead."
         fi
-        _latest143="${_best}"
 
-        while IFS= read -r _cand; do
-            [[ -z "${_cand}" ]] && continue
-            _key="ParsAvan|${_cand}"
-            [[ -n "${_have[${_key}]:-}" ]] && continue
+        local _want_name="" _url_cand=""
+        if [[ -n "${_manifest}" ]]; then
+            # Every listed version becomes an exact filename. Entries that turn
+            # out to be missing (404) are dropped silently, so a stale manifest
+            # line can never break the table.
+            while IFS= read -r _cand; do
+                [[ -z "${_cand}" ]] && continue
+                _want_name="IceWarpServer-${_cand}_RHEL9_x64.tar.gz"
+                _key="ParsAvan|${_want_name}"
+                [[ -n "${_have[${_key}]:-}" ]] && continue
+                _url_cand="${_pa_dir%/}/${_want_name}"
+                _probe="$(_http_code_of "${_url_cand}" 1)"
+                case "${_probe}" in
+                    200|206)
+                        _have["${_key}"]=1
+                        _exact="$(archive_exact_version "${_url_cand}" 1)" || _exact="${_cand}"
+                        _pa_rows+=("${_exact}|${_want_name}|${_url_cand}")
+                        add_output_line "[OK] ParsAvan: ${_want_name} (v${_exact})."
+                        ;;
+                    404) : ;;   # listed but not uploaded - skip quietly
+                    *)   add_output_line "[WARN] ParsAvan: ${_want_name} returned HTTP ${_probe}." ;;
+                esac
+            done <<< "${_manifest}"
 
-            _probe="$(_http_code_of "${_pa_dir%/}/${_cand}" 1)"
-            case "${_probe}" in
-                200|206)
+            # The fixed name represents the newest build and may exist even
+            # when the manifest does not mention it.
+            _key="ParsAvan|IceWarpServer-14.3.0_RHEL9_x64.tar.gz"
+            if [[ -z "${_have[${_key}]:-}" ]]; then
+                _url_cand="${_pa_dir%/}/IceWarpServer-14.3.0_RHEL9_x64.tar.gz"
+                if _http_code_of "${_url_cand}" 1 | grep -qE '^(200|206)$'; then
                     _have["${_key}"]=1
-                    _exact="$(archive_exact_version "${_pa_dir%/}/${_cand}" 1)" || _exact="unknown"
-                    _pa_rows+=("${_exact}|${_cand}|${_pa_dir%/}/${_cand}")
-                    add_output_line "[OK] ParsAvan: ${_cand} (v${_exact})."
-                    ;;
-                404)
-                    : ;;   # simply not uploaded - silent by design
-                *)
-                    add_output_line "[WARN] ParsAvan probe for ${_cand} returned HTTP ${_probe}."
-                    ;;
-            esac
-        done < <(pars_avan_candidates "${_latest143:-14.3.0}" 2)
+                    _exact="$(archive_exact_version "${_url_cand}" 1)" || _exact="unknown"
+                    _pa_rows+=("${_exact}|IceWarpServer-14.3.0_RHEL9_x64.tar.gz|${_url_cand}")
+                    add_output_line "[OK] ParsAvan: fixed-name package present."
+                fi
+            fi
+        else
+            # Fallback: seed from the newest 14.3 build, then probe the fixed
+            # name plus the two previous patch levels.
+            if [[ -z "${_best}" ]]; then
+                add_output_line "[INFO] Reading the fixed ParsAvan package for a seed version."
+                _best="$(archive_exact_version "${_pa_pkg}" 1)" || _best=""
+            fi
+            _latest143="${_best}"
+
+            while IFS= read -r _cand; do
+                [[ -z "${_cand}" ]] && continue
+                _key="ParsAvan|${_cand}"
+                [[ -n "${_have[${_key}]:-}" ]] && continue
+
+                _probe="$(_http_code_of "${_pa_dir%/}/${_cand}" 1)"
+                case "${_probe}" in
+                    200|206)
+                        _have["${_key}"]=1
+                        _exact="$(archive_exact_version "${_pa_dir%/}/${_cand}" 1)" || _exact="unknown"
+                        _pa_rows+=("${_exact}|${_cand}|${_pa_dir%/}/${_cand}")
+                        add_output_line "[OK] ParsAvan: ${_cand} (v${_exact})."
+                        ;;
+                    404)
+                        : ;;   # simply not uploaded - silent by design
+                    *)
+                        add_output_line "[WARN] ParsAvan probe for ${_cand} returned HTTP ${_probe}."
+                        ;;
+                esac
+            done < <(pars_avan_candidates "${_latest143:-14.3.0}" 2)
+        fi
 
         if (( ${#_pa_rows[@]} == 0 )); then
-            add_output_line "[WARN] ParsAvan returned no packages for the probed names."
+            add_output_line "[WARN] ParsAvan returned no packages."
         fi
     fi
 
@@ -3519,7 +3627,7 @@ action_check_versions() {
 
     local -a _ord=()
     local -A _num=()
-    local _i=0 _count=0 _src="" _tag="" _line=""
+    local _i=0 _src="" _tag="" _line=""
     local _sorted_official=() _sorted_pa=()
     while IFS= read -r _line; do _sorted_official+=("${_line}"); done \
         < <(printf '%s\n' "${_official_rows[@]}" | grep -v '^$' | sort -t'|' -k1,1Vr)
@@ -3571,7 +3679,11 @@ action_check_versions() {
         add_output_line "${_line}"
     done
 
-    local _count="${_i}"
+    # The bound the operator is told about and the bound the validation uses
+    # must be the SAME thing: the length of the list that was actually built.
+    # A separate counter drifted from the rows once, so it is derived, never
+    # carried in its own variable.
+    local _count="${#_ord[@]}"
     add_output_line ""
     add_output_line "[INFO] Exact versions are read from inside each archive."
     add_output_line "[INFO] Enter a number (1-${_count}) to INSTALL it now, or press Enter to cancel."
@@ -3601,7 +3713,7 @@ action_check_versions() {
         show_pane
         return 0
     fi
-    if ! [[ "${_input}" =~ ^[0-9]+$ ]] || (( 10#${_input} < 1 || 10#${_input} > _count )); then
+    if ! [[ "${_input}" =~ ^[0-9]+$ ]] || (( 10#${_input} < 1 || 10#${_input} > ${#_ord[@]} )); then
         add_output_line "[FAIL] Invalid selection: '${_input}' (expected 1-${_count})."
         show_pane "Invalid selection"
         return 1
