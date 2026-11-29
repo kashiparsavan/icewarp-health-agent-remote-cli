@@ -2743,8 +2743,40 @@ update_agent() {
     # (e.g. inside Iran) the first lookup alone can exceed a few seconds.
     getent hosts parsavan.com >/dev/null 2>&1
 
-    probe_official_repo
-    probe_pars_avan
+    # ---- preset package, chosen in "Check available versions" --------------
+    # The version browser installs directly through here, so the URL never has
+    # to travel through the terminal clipboard. That avoids the whole OSC 52
+    # question: any terminal can run this path.
+    if [[ -n "${IW_PRESET_PKG:-}" ]]; then
+        url="${IW_PRESET_PKG}"
+        src="selected package"
+        add_output_line "[INFO] Installing the package selected in the version browser:"
+        add_output_line "       ${IW_PRESET_PKG##*/}"
+        if [[ -n "${IW_PRESET_VER:-}" ]]; then
+            add_output_line "       exact version: ${IW_PRESET_VER}"
+        fi
+        add_output_line ""
+        # Branch gate: a cross-branch package is still refused, exactly as a
+        # typed custom URL would be.
+        if (( IW_INSTALLED == 1 )) && [[ -n "${IW_PRESET_VER:-}" ]]; then
+            local _pb="" _ib=""
+            branch_of "${IW_PRESET_VER}" _pb
+            branch_of "${IW_VERSION}" _ib
+            if [[ -n "${_pb}" && -n "${_ib}" && "${_pb}" != "${_ib}" ]]; then
+                add_output_line "[WARN] Major version jumps are not supported directly."
+                add_output_line "[WARN] ${IW_PRESET_VER} is branch ${_pb}; installed is ${_ib}."
+                STATUS_MSG="Ready"
+                show_pane "Different branch"
+                return 1
+            fi
+        fi
+        IW_PRESET_HANDLED=1
+    fi
+
+    if [[ "${IW_PRESET_HANDLED:-0}" != "1" ]]; then
+        probe_official_repo
+        probe_pars_avan
+    fi
 
     # The newest build of the INSTALLED branch is now known: that - not the
     # absolute latest - is what the header warning compares against.
@@ -2763,6 +2795,9 @@ update_agent() {
     probe_status "${IW_PA_CODE}" "${IW_PA_OK}"
     local pa_color="${PST_COLOR}" pa_status="${PST_TEXT}"
 
+    # A preset package is already chosen: skip the source report and the
+    # 1-4 prompt entirely. The browser that sent us here is the selection.
+    if [[ "${IW_PRESET_HANDLED:-0}" != "1" ]]; then
     LOG_BUFFER=()
     add_output_line "[INFO] IceWarp package sources:"
     if (( IW_INSTALLED == 1 )); then
@@ -2810,6 +2845,8 @@ update_agent() {
     if ! prompt_key "Select source [1-4]:" "1234" choice 1; then
         choice="4"
     fi
+
+    fi   # end of the interactive source report / prompt
 
     local custom=""
     case "${choice}" in
@@ -3249,6 +3286,62 @@ proxy_first_guard() {
     esac
 }
 # ---------------------------------------------------------------------------
+# previous_patch_versions <version> [count] - the N patch levels below <version>.
+#
+# The ParsAvan mirror always carries the fixed name
+# IceWarpServer-14.3.0_RHEL9_x64.tar.gz (the newest 14.3 build) and MAY carry
+# the previous one or two patch builds under their full name. Those are only
+# found by asking for them, so the candidates are computed from whatever the
+# official mirror listed as the newest 14.3 build.
+# "14.3.0.15" with count 2 prints 14.3.0.14 then 14.3.0.13. A build with no
+# patch component has nothing below it and prints nothing.
+# ---------------------------------------------------------------------------
+previous_patch_versions() {
+    local _v="$1" _n="${2:-2}" _branch="" _patch="" _i=0 _out=""
+
+    # Branch = first two components (14.3); the rest is the build path.
+    _branch="$(printf '%s' "${_v}" | awk -F. '{print $1"."$2}')"
+    [[ -n "${_branch}" ]] || return 1
+
+    # The last component is the patch. git-less maths: strip a trailing ANB
+    # number and decrement it, keeping the middle components intact.
+    _patch="$(printf '%s' "${_v}" | sed -E 's/^[0-9]+\.[0-9]+\.?//; s/^([0-9]+\.)*([0-9]+)$/\2/')"
+    [[ "${_v}" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+
+    local _mid="" _numpad=""
+    _mid="$(printf '%s' "${_v}" | awk -F. '{for(i=3;i<NF;i++) printf "%s.", $i}')"
+    _patch="$(printf '%s' "${_v}" | awk -F. '{print $NF}')"
+    [[ "${_patch}" =~ ^[0-9]+$ ]] || return 1
+
+    for (( _i = 1; _i <= _n; _i++ )); do
+        local _p=$(( 10#${_patch} - _i ))
+        (( _p < 0 )) && break
+        printf '%s%s%d\n' "${_branch}." "${_mid}" "${_p}"
+    done
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# pars_avan_candidates <latest-14.3-version> [extra-count]
+# Print the exact filenames to probe on the ParsAvan mirror, in the order they
+# should be offered: the FIXED name first (it is the newest build and always
+# exists), then the computed previous patches.
+# ---------------------------------------------------------------------------
+pars_avan_candidates() {
+    local _v="$1" _n="${2:-2}" _pv=""
+
+    # The fixed name has no patch component and always represents the newest
+    # 14.3 build that was uploaded.
+    printf '%s\n' "IceWarpServer-14.3.0_RHEL9_x64.tar.gz"
+
+    while IFS= read -r _pv; do
+        [[ -z "${_pv}" ]] && continue
+        printf 'IceWarpServer-%s_RHEL9_x64.tar.gz\n' "${_pv}"
+    done < <(previous_patch_versions "${_v}" "${_n}")
+    return 0
+}
+
+# ---------------------------------------------------------------------------
 # _http_code_of <url> [auth] - print the HTTP status the server returns.
 # Tells "the mirror refuses listings" (403) apart from "the file is there but
 # needs credentials" (401 -> 200). Only a 1-byte range is requested.
@@ -3284,11 +3377,10 @@ action_check_versions() {
     local _ua='Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36'
     local _official_base="${ICEWARP_OFFICIAL_REPO:-}"
     local _pa_pkg="${ICEWARP_PARS_AVAN_URL:-}"
-    local _rows=() _specs=() _files=()
-    local _spec="" _url="" _auth="" _src="" _base="" _page="" _raw="" _file=""
-    local _pa_dir="" _existing="" _dup=0 _cred_ok=0 _auth_seen=0 _probe=""
-    local _exact="" _key=""
-    local -A _seen=()
+    local _pa_dir="" _official_rows=() _pa_rows=() _all=()
+    local _url="" _existing="" _dup=0 _cred_ok=0 _probe="" _file="" _exact=""
+    local _latest143="" _cand="" _key="" _seen=""
+    local -A _have=()
 
     # VERSION ships the authoritative mirror URLs; fetch only that tiny file.
     if [[ -z "${_official_base}" || -z "${_pa_pkg}" ]]; then
@@ -3299,231 +3391,242 @@ action_check_versions() {
     fi
     _official_base="${_official_base:-https://dl.icewarp.com/server/RedHat/RedHat9/icewarp14/}"
     _pa_pkg="${_pa_pkg:-https://parsavan.com/support/iceautochecker/linux-agent/source/IceWarpServer-14.3.0_RHEL9_x64.tar.gz}"
+    _pa_dir="${_pa_pkg%/*}"
 
     LOG_BUFFER=()
     add_output_line "[INFO] Fetching available versions from mirrors..."
     add_output_line "[INFO] Exact versions are read from inside each archive (HTTP Range); filenames are never trusted."
     show_pane "Fetching versions..."
 
-    # ParsAvan is behind Basic Auth; without this its "listing" is a 401 page.
+    # ---- 1. the OFFICIAL mirror: a real directory listing ------------------
+    local _ob="" _bases=("${_official_base%/}" "https://dl.icewarp.com")
+    local _page="" _files=""
+    for _ob in "${_bases[@]}"; do
+        _page=""
+        if command -v curl >/dev/null 2>&1; then
+            _page="$(curl -sL --http0.9 --max-time 30 -A "${_ua}" "${_ob%/}/" 2>/dev/null)"
+        fi
+        if [[ -z "${_page}" ]] && command -v wget >/dev/null 2>&1; then
+            _page="$(wget -q -O - --timeout=30 --header="User-Agent: ${_ua}" "${_ob%/}/" 2>/dev/null)"
+        fi
+        _files="$(printf '%s\n' "${_page}" | _version_files_from_listing Official)"
+        [[ -n "${_files}" ]] && break
+    done
+
+    if [[ -n "${_files}" ]]; then
+        while IFS='|' read -r _src _file; do
+            [[ -z "${_file}" ]] && continue
+            _key="Official|${_file}"
+            [[ -n "${_have[${_key}]:-}" ]] && continue
+            _have["${_key}"]=1
+            _exact="$(archive_exact_version "${_ob%/}/${_file}" 0)" || _exact="unknown"
+            _official_rows+=("${_exact}|${_file}|${_ob%/}/${_file}")
+        done <<< "${_files}"
+        add_output_line "[OK] Official: ${#_official_rows[@]} package(s) listed."
+    else
+        add_output_line "[WARN] The official mirror returned no listing."
+    fi
+
+    # Newest 14.3 build anywhere on the official mirror: the seed for the
+    # ParsAvan previous-patch probes.
+    local _r="" _ev="" _best=""
+    for _r in "${_official_rows[@]}"; do
+        IFS='|' read -r _ev _file _url <<< "${_r}"
+        [[ "${_ev}" =~ ^14\.3\. ]] || continue
+        if [[ -z "${_best}" ]] || version_lt "${_best}" "${_ev}"; then
+            _best="${_ev}"
+        fi
+    done
+
+    # Seed fallback: the FILENAME still carries a version, and although it is
+    # never displayed as the exact build, it is good enough to decide which
+    # previous patches to probe. Without this, one unreadable archive would
+    # suppress every previous-patch probe.
+    if [[ -z "${_best}" ]]; then
+        local _fv=""
+        for _r in "${_official_rows[@]}"; do
+            IFS='|' read -r _ev _file _url <<< "${_r}"
+            _fv="$(printf '%s' "${_file}" \
+                | grep -oE '[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?' | head -n 1)"
+            [[ "${_fv}" =~ ^14\.3\. ]] || continue
+            [[ -z "${_best}" ]] || version_lt "${_best}" "${_fv}" || continue
+            _best="${_fv}"
+        done
+    fi
+
+    # ---- 2. the ParsAvan mirror -------------------------------------------
+    # It has NO directory listing (403). It always carries the FIXED name
+    # IceWarpServer-14.3.0_RHEL9_x64.tar.gz, which is the newest 14.3 build,
+    # and may carry the previous one or two patches under their full name.
     if _dl_creds_ensure; then
         _cred_ok=1
     else
-        add_output_line "[FAIL] ParsAvan needs credentials - export AGENT_DL_USER / AGENT_DL_PASS or cache them in ${DL_CRED_FILE}."
+        add_output_line ""
+        add_output_line "[WARN] ParsAvan needs credentials - skipping that mirror."
+        add_output_line "[INFO] Export AGENT_DL_USER / AGENT_DL_PASS or cache them in ${DL_CRED_FILE}."
     fi
 
-    # Directory listings end in a slash. The official base comes from VERSION,
-    # the mirror root is a fallback. Both known ParsAvan locations are tried.
-    local _ob="" _official_bases=("${_official_base%/}" "https://dl.icewarp.com")
-    for _ob in "${_official_bases[@]}"; do
-        _dup=0
-        for _existing in "${_specs[@]}"; do
-            [[ "${_existing%%|*}" == "${_ob%/}" ]] && _dup=1
-        done
-        (( _dup == 1 )) && continue
-        _specs+=("${_ob%/}/|0|Official|${_ob%/}")
-    done
     if (( _cred_ok == 1 )); then
-        for _pa_dir in "${_pa_pkg%/*}" "https://parsavan.com/support/iceautochecker/linux-agent"; do
-            _dup=0
-            for _existing in "${_specs[@]}"; do
-                [[ "${_existing%%|*}" == "${_pa_dir%/}" ]] && _dup=1
-            done
-            (( _dup == 1 )) && continue
-            _specs+=("${_pa_dir%/}/|1|ParsAvan|${_pa_dir%/}")
-        done
+        # Seed: newest 14.3 from the official listing, else the version inside
+        # the fixed package itself.
+        if [[ -z "${_best}" ]]; then
+            add_output_line "[INFO] Official listing unavailable - reading the fixed ParsAvan package instead."
+            _best="$(archive_exact_version "${_pa_pkg}" 1)" || _best=""
+        fi
+        _latest143="${_best}"
 
-        # DIRECT PROBE of the package VERSION points at.
-        # The mirrors answer 403 for a directory listing (autoindex disabled)
-        # but 401 -> 200 for the tarball itself, which is exactly why the
-        # installer finds ParsAvan and the browser did not. Probing the known
-        # file gives the mirror a chance to appear even with no index at all.
-        if [[ -n "${_pa_pkg}" ]]; then
-            _dup=0
-            for _existing in "${_specs[@]}"; do
-                [[ "${_existing%%|*}" == "${_pa_pkg}" ]] && _dup=1
-            done
-            if (( _dup == 0 )); then
-                _probe="$(_http_code_of "${_pa_pkg}" 1)"
-                if [[ "${_probe}" == "200" || "${_probe}" == "206" ]]; then
-                    _files="${_pa_pkg##*/}"
-                    _exact="$(archive_exact_version "${_pa_pkg}" 1)" || _exact="unknown"
-                    _key="ParsAvan|${_files}"
-                    if [[ -z "${_seen[${_key}]:-}" ]]; then
-                        _seen["${_key}"]=1
-                        _rows+=("${_exact}|ParsAvan|${_files}|${_pa_pkg}")
-                        add_output_line "[OK] ParsAvan: direct probe found ${_files} (v${_exact})."
-                        add_output_line "[INFO] ParsAvan disables directory listing; only the"
-                        add_output_line "[INFO] package named in VERSION can be discovered."
-                    fi
-                else
-                    add_output_line "[WARN] ParsAvan package probe returned HTTP ${_probe}: ${_pa_pkg}"
-                fi
-            fi
+        while IFS= read -r _cand; do
+            [[ -z "${_cand}" ]] && continue
+            _key="ParsAvan|${_cand}"
+            [[ -n "${_have[${_key}]:-}" ]] && continue
+
+            _probe="$(_http_code_of "${_pa_dir%/}/${_cand}" 1)"
+            case "${_probe}" in
+                200|206)
+                    _have["${_key}"]=1
+                    _exact="$(archive_exact_version "${_pa_dir%/}/${_cand}" 1)" || _exact="unknown"
+                    _pa_rows+=("${_exact}|${_cand}|${_pa_dir%/}/${_cand}")
+                    add_output_line "[OK] ParsAvan: ${_cand} (v${_exact})."
+                    ;;
+                404)
+                    : ;;   # simply not uploaded - silent by design
+                *)
+                    add_output_line "[WARN] ParsAvan probe for ${_cand} returned HTTP ${_probe}."
+                    ;;
+            esac
+        done < <(pars_avan_candidates "${_latest143:-14.3.0}" 2)
+
+        if (( ${#_pa_rows[@]} == 0 )); then
+            add_output_line "[WARN] ParsAvan returned no packages for the probed names."
         fi
     fi
 
-    for _spec in "${_specs[@]}"; do
-        IFS='|' read -r _url _auth _src _base <<< "${_spec}"
-        _page=""
-        if command -v curl >/dev/null 2>&1; then
-            if [[ "${_auth}" == "1" ]]; then
-                _page="$(curl -sL --http0.9 --max-time 30 -A "${_ua}" \
-                             -u "${AUTH_USER}:${AUTH_PASS}" "${_url}" 2>/dev/null)"
-            else
-                _page="$(curl -sL --http0.9 --max-time 30 -A "${_ua}" "${_url}" 2>/dev/null)"
-            fi
-        fi
-        if [[ -z "${_page}" ]] && command -v wget >/dev/null 2>&1; then
-            if [[ "${_auth}" == "1" ]]; then
-                _page="$(wget -q -O - --timeout=30 --header="User-Agent: ${_ua}" \
-                              --user="${AUTH_USER}" --password="${AUTH_PASS}" "${_url}" 2>/dev/null)"
-            else
-                _page="$(wget -q -O - --timeout=30 --header="User-Agent: ${_ua}" "${_url}" 2>/dev/null)"
-            fi
-        fi
-        _files="$(printf '%s\n' "${_page}" | _version_files_from_listing "${_src}")"
+    # ---- 3. one numbered list across both tables ---------------------------
+    # The numbers are assigned AFTER both tables are known, so a selection
+    # can never be ambiguous about which mirror it means.
+    _all=()
+    _r=""
+    for _r in "${_official_rows[@]}"; do _all+=("Official|${_r}"); done
+    for _r in "${_pa_rows[@]}"; do _all+=("ParsAvan|${_r}"); done
 
-        # Second attempt: the IceWarp/ParsAvan servers answer HTTP/0.9, and some
-        # paths hand back a RAW directory dump (one filename per line) instead
-        # of an autoindex page. Without this, the mirror that actually carries
-        # every build is silently reported as "no packages".
-        if [[ -z "${_files}" ]]; then
-            _raw=""
-            if command -v curl >/dev/null 2>&1; then
-                if [[ "${_auth}" == "1" ]]; then
-                    _raw="$(curl -sL --http0.9 --max-time 30 -A "${_ua}" \
-                                -u "${AUTH_USER}:${AUTH_PASS}" "${_url}" 2>/dev/null)"
-                else
-                    _raw="$(curl -sL --http0.9 --max-time 30 -A "${_ua}" "${_url}" 2>/dev/null)"
-                fi
-            fi
-            if [[ -n "${_raw}" ]]; then
-                _files="$(printf '%s\n' "${_raw}" | _version_files_from_listing "${_src}")"
-            fi
-        fi
-
-        if [[ -z "${_files}" ]]; then
-            if printf '%s' "${_page}" | grep -qiE '(401 Unauthorized|403 Forbidden|<title>401|<title>403)'; then
-                (( _auth == 1 )) && _auth_seen=1
-                add_output_line "[WARN] ${_src} listing refused access: ${_url}"
-                add_output_line "[INFO] The mirror needs Basic Auth - check AGENT_DL_USER / AGENT_DL_PASS."
-            else
-                add_output_line "[WARN] ${_src} listing had no packages: ${_url}"
-            fi
-            continue
-        fi
-        add_output_line "[OK] ${_src}: found $(printf '%s\n' "${_files}" | wc -l) package(s)."
-        while IFS='|' read -r _src _file; do
-            [[ -z "${_file}" ]] && continue
-            _key="${_src}|${_file}"
-            [[ -n "${_seen[${_key}]:-}" ]] && continue
-            _seen["${_key}"]=1
-            _exact="$(archive_exact_version "${_base%/}/${_file}" "${_auth}")" || _exact="unknown"
-            _rows+=("${_exact}|${_src}|${_file}|${_base%/}/${_file}")
-        done <<< "${_files}"
-    done
-
-    if (( _auth_seen == 1 )); then
-        add_output_line "[INFO] ParsAvan needs Basic Auth: export AGENT_DL_USER / AGENT_DL_PASS or cache them in ${DL_CRED_FILE}."
-    fi
-
-    if [[ ${#_rows[@]} -eq 0 ]]; then
+    if (( ${#_all[@]} == 0 )); then
+        add_output_line ""
         add_output_line "[FAIL] No versions found on either mirror."
-        add_output_line "[INFO] Check mirror URLs in VERSION, network access, and Basic Auth credentials."
+        add_output_line "[INFO] Check the mirror URLs in VERSION, network access, and Basic Auth."
         show_pane "No versions found"
         return 1
     fi
 
+    local -a _ord=()
+    local -A _num=()
+    local _i=0 _count=0 _src="" _tag="" _line=""
+    local _sorted_official=() _sorted_pa=()
+    while IFS= read -r _line; do _sorted_official+=("${_line}"); done \
+        < <(printf '%s\n' "${_official_rows[@]}" | grep -v '^$' | sort -t'|' -k1,1Vr)
+    # ParsAvan: the FIXED name is the newest build by definition, so it leads
+    # its table whether or not its internal version could be read; the probed
+    # previous patches follow, newest first.
+    local _pa_fixed="" _pa_rest=""
+    for _line in "${_pa_rows[@]}"; do
+        [[ -z "${_line}" ]] && continue
+        case "${_line}" in
+            *"|IceWarpServer-14.3.0_RHEL9_x64.tar.gz|"*) _pa_fixed="${_line}" ;;
+            *) _pa_rest+="${_line}"$'\n' ;;
+        esac
+    done
+    [[ -n "${_pa_fixed}" ]] && _sorted_pa+=("${_pa_fixed}")
+    while IFS= read -r _line; do
+        [[ -n "${_line}" ]] && _sorted_pa+=("${_line}")
+    done < <(printf '%s' "${_pa_rest}" | grep -v '^$' | sort -t'|' -k1,1Vr)
 
-    # Sort rows by the exact INSIDE version (newest first), then source/name.
-    local _sorted=() _row=""
-    while IFS= read -r _row; do
-        [[ -n "${_row}" ]] && _sorted+=("${_row}")
-    done < <(printf '%s\n' "${_rows[@]}" | sort -t'|' -k1,1Vr -k2,2 -k3,3)
-
-    # The version column is always the version read from inside the archive.
     LOG_BUFFER=()
     add_output_line ""
-    add_output_line "Available IceWarp packages (exact versions read from inside each archive):"
-    printf -v _row '%-4s | %-9s | %-22s | %s' "No." "Source" "Exact Internal Version" "Filename"
-    add_output_line "${_row}"
-    add_output_line "-----|-----------|------------------------|---------------------------------------"
-    # Every row is numbered: the prompt below asks for "row number", so the
-    # number has to be visible on the row or the operator has to count.
-    local _exact="" _src="" _file="" _url="" _n=0
-    for _row in "${_sorted[@]}"; do
-        IFS='|' read -r _exact _src _file _url <<< "${_row}"
-        _n=$(( _n + 1 ))
-        printf -v _row '[%d]  | %-9s | %-22s | %s' \
-            "${_n}" "${_src}" "${_exact}" "${_file}"
-        add_output_line "${_row}"
+    add_output_line "--- Official Mirror ---"
+    printf -v _line '%-4s | %-22s | %s' "No." "Exact Version" "Filename"
+    add_output_line "${_line}"
+    add_output_line "-----|------------------------|---------------------------------------"
+    for _r in "${_sorted_official[@]}"; do
+        IFS='|' read -r _exact _file _url <<< "${_r}"
+        _i=$(( _i + 1 ))
+        _num["Official|${_file}"]="${_i}"
+        _ord+=("Official|${_r}")
+        printf -v _line '[%d]  | %-22s | %s' "${_i}" "${_exact}" "${_file}"
+        add_output_line "${_line}"
     done
-    add_output_line ""
-    add_output_line "[INFO] Filenames are only candidates; an unreadable archive shows 'unknown'."
-    add_output_line "[INFO] Select a row to copy its download URL to the terminal clipboard (OSC 52)."
-    add_output_line "[INFO] Enter row number (1-${#_sorted[@]}), or press Enter to cancel."
-    add_output_line ""
-    show_pane "Select row to copy URL (Enter to cancel)"
 
-    # The TUI runs -icanon -echo, so a plain `read` here would NOT get the
-    # typed digits echoed and would hand back whatever the line discipline has
-    # queued. Echo is turned off for the duration and the answer is echoed by
-    # us on one line, then erased: the pane must not keep a stray "1" behind.
-    local _input=""
-    local _stty_save=""
+    add_output_line ""
+    add_output_line "--- ParsAvan Mirror ---"
+    printf -v _line '%-4s | %-22s | %s' "No." "Exact Version" "Filename"
+    add_output_line "${_line}"
+    add_output_line "-----|------------------------|---------------------------------------"
+    for _r in "${_sorted_pa[@]}"; do
+        IFS='|' read -r _exact _file _url <<< "${_r}"
+        _i=$(( _i + 1 ))
+        _num["ParsAvan|${_file}"]="${_i}"
+        _ord+=("ParsAvan|${_r}")
+        _tag=""
+        # The fixed name is always the newest build the mirror carries.
+        [[ "${_file}" == "IceWarpServer-14.3.0_RHEL9_x64.tar.gz" ]] && _tag=" (Latest)"
+        printf -v _line '[%d]  | %-22s | %s%s' "${_i}" "${_exact}" "${_file}" "${_tag}"
+        add_output_line "${_line}"
+    done
+
+    local _count="${_i}"
+    add_output_line ""
+    add_output_line "[INFO] Exact versions are read from inside each archive."
+    add_output_line "[INFO] Enter a number (1-${_count}) to INSTALL it now, or press Enter to cancel."
+    add_output_line "[INFO] Installing from here skips the clipboard entirely."
+    add_output_line ""
+    show_pane "Select a package to install (Enter to cancel)"
+
+    # ---- 4. read the selection --------------------------------------------
+    # The TUI runs -icanon -echo, so echo is switched off for the read and the
+    # answer is erased afterwards; a bare `read` here returned the line
+    # discipline buffer instead of the digits.
+    local _input="" _stty_save=""
     _stty_save="$(stty -g 2>/dev/null </dev/tty || true)"
     stty -echo icanon 2>/dev/null </dev/tty || true
-    printf 'Select row (1-%d), or press Enter to cancel: ' "${#_sorted[@]}" > /dev/tty
+    printf 'Select package (1-%d), or press Enter to cancel: ' "${_count}" > /dev/tty
     IFS= read -r _input < /dev/tty || _input=""
     [[ -n "${_stty_save}" ]] && stty "${_stty_save}" 2>/dev/null </dev/tty
     stty -icanon -echo min 1 time 0 2>/dev/null </dev/tty || true
-    # Erase the echoed answer so the pane stays clean.
     printf '\r\033[2K' > /dev/tty
 
-    # Strip every kind of whitespace, including the \r a terminal may append
-    # when the line discipline is still in canonical mode.
     _input="${_input//[[:space:]]/}"
     _input="${_input//$'\r'/}"
     _input="${_input//$'\n'/}"
 
     if [[ -z "${_input}" ]]; then
-        add_output_line "[INFO] Cancelled."
+        add_output_line "[INFO] Cancelled - nothing was installed."
         show_pane
         return 0
     fi
-    if ! [[ "${_input}" =~ ^[0-9]+$ ]] || (( 10#${_input} < 1 || 10#${_input} > ${#_sorted[@]} )); then
-        add_output_line "[FAIL] Invalid selection: '${_input}' (expected 1-${#_sorted[@]})."
+    if ! [[ "${_input}" =~ ^[0-9]+$ ]] || (( 10#${_input} < 1 || 10#${_input} > _count )); then
+        add_output_line "[FAIL] Invalid selection: '${_input}' (expected 1-${_count})."
         show_pane "Invalid selection"
         return 1
     fi
     _input="$(( 10#${_input} ))"
 
-    local _selected="${_sorted[$((_input - 1))]}"
-    IFS='|' read -r _exact _src _file _url <<< "${_selected}"
+    local _pick="${_ord[$((_input - 1))]}"
+    local _want_src="" _want_ver="" _want_file="" _want_url=""
+    IFS='|' read -r _want_src _want_ver _want_file _want_url <<< "${_pick}"
 
-    # OSC 52 is a request to the terminal, not a guarantee: tmux without
-    # set-clipboard, screen, Linux console and many SSH chains ignore it.
-    # The URL is therefore ALWAYS printed as the durable answer; the escape is
-    # best-effort on top. A terminal that does not understand it simply
-    # discards the sequence - it can never turn this into an error.
-    local _encoded_url=""
-    if command -v base64 >/dev/null 2>&1; then
-        _encoded_url="$(printf '%s' "${_url}" | base64 -w 0 2>/dev/null)" || _encoded_url=""
-    fi
-    if [[ -n "${_encoded_url}" ]]; then
-        printf '\033]52;c;%s\a' "${_encoded_url}" 2>/dev/null || true
-        add_output_line "[OK] Selected ${_src} ${_exact} (${_file})."
-        add_output_line "[INFO] URL sent to the terminal clipboard (OSC 52, best effort)."
-    else
-        add_output_line "[OK] Selected ${_src} ${_exact} (${_file})."
-        add_output_line "[WARN] base64 is missing - copying to the clipboard was skipped."
-    fi
-    add_output_line "[INFO] Paste with Ctrl+Shift+V or right-click in your terminal."
-    add_output_line "[INFO] If the clipboard stayed empty, copy this URL by hand:"
-    add_output_line "${_url}"
-    show_pane "URL ready"
-    return 0
+    # ---- 5. hand the package to the installer ------------------------------
+    # No clipboard, no retyping: the exact URL is passed straight through.
+    add_output_line ""
+    add_output_line "[OK] Selected ${_want_src} ${_want_ver} (${_want_file})."
+    add_output_line "[INFO] Starting the installer for this package..."
+    add_output_line "[INFO] URL: ${_want_url}"
+    show_pane "Installing..."
+
+    IW_PRESET_PKG="${_want_url}"
+    IW_PRESET_VER="${_want_ver}"
+    update_agent
+    local _rc=$?
+    IW_PRESET_PKG=""
+    IW_PRESET_VER=""
+    return "${_rc}"
 }
 
 # ---------------------------------------------------------------------------

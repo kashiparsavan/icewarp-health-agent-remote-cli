@@ -7,6 +7,30 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Added
 
+- **Installing straight from "Check available versions".** Selecting a row now
+  hands the package URL to the installer directly instead of asking the operator
+  to paste it from the terminal clipboard. OSC 52 is a request the terminal may
+  ignore (tmux without set-clipboard, screen, Linux console, many SSH chains),
+  so on those terminals the old flow dead-ended with an empty clipboard and no
+  way to continue to Install / Update. The copy path is gone from this action:
+  the URL never leaves the program.
+
+### Changed
+
+- **ParsAvan is probed by name, not by listing.** The mirror disables directory
+  listing (403) while its packages answer 401 -> 200, so it can never be
+  crawled. It always carries the fixed name
+  IceWarpServer-14.3.0_RHEL9_x64.tar.gz, which is the newest 14.3 build, and may
+  carry the previous one or two patches under their full name. The browser now
+  probes those exact filenames: the fixed name always, then the previous two
+  patch levels computed from the newest 14.3 build the official mirror listed.
+  200 is listed, 404 is skipped silently.
+  New helpers: previous_patch_versions() and pars_avan_candidates().
+- **The browser shows two tables.** "--- Official Mirror ---" and
+  "--- ParsAvan Mirror ---" are separate, with one continuous numbering across
+  both so a selection is never ambiguous. The fixed ParsAvan package leads its
+  table and is tagged "(Latest)".
+
 - **Proxy-First (menu 9) now runs a pre-flight before touching anything.**
   Selecting it used to stop Nginx and restart IceWarp even when the layout was
   already correct. It now inspects the live listeners first: when Nginx owns
