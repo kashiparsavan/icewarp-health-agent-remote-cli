@@ -2596,6 +2596,7 @@ probe_pars_avan() {
     IW_PA_OK=0
     IW_PA_VERSION=""
     IW_PA_FILE=""
+    IW_PA_URL=""
     IW_PA_CODE="000"
 
     if [[ -z "${ICEWARP_PARS_AVAN_URL}" ]]; then
@@ -2603,30 +2604,34 @@ probe_pars_avan() {
         return 1
     fi
 
-    # ParsAvan's file names carry the full version and change with every
-    # upload, so the URL in VERSION is the DIRECTORY. The newest package is
-    # resolved by PROBING each candidate from the operator's manifest, newest
-    # first, with the official mirror's newest build as the last resort. A
-    # stale manifest line therefore falls through instead of reporting 404.
-    local _pa_dir="${ICEWARP_PARS_AVAN_URL%/}"
-    local _pa_seed="" _pa_pick=""
+    # Credentials FIRST. Without them ParsAvan answers 401 and the probe
+    # looks like a missing file - which is exactly how this item showed
+    # "Reachable - Not Found" while Option 1 listed the same mirror fine.
+    _dl_creds_ensure >/dev/null 2>&1 || true
+
+    # Same list Option 1 renders: manifest candidates, each one probed,
+    # newest first. One implementation, so the two items cannot disagree.
+    local _dir="${ICEWARP_PARS_AVAN_URL%/}" _first=""
+    local _pa_dir="" _pa_seed="" _pa_pick=""
     if [[ "${ICEWARP_PARS_AVAN_URL}" == *.tar.gz ]]; then
         _pa_pick="${ICEWARP_PARS_AVAN_URL}"
     else
-        # Seed: the newest 14.3 build the official mirror listed.
-        if [[ -n "${TARGET_VERSION}" ]]; then
-            _pa_seed="${TARGET_VERSION}"
+        _first="$(pars_avan_list_packages "${_dir}" 1 2>/dev/null | head -n 1)" || _first=""
+        if [[ -n "${_first}" ]]; then
+            _pa_pick="${_first##*|}"
+        else
+            # Nothing in the manifest answered; fall back to the newest
+            # official build before giving up on the mirror.
+            _pa_seed="${TARGET_VERSION:-}"
+            _pa_pick="$(pars_avan_resolve_package "${_dir}" "${_pa_seed}" 2>/dev/null)" || _pa_pick=""
         fi
-        _pa_pick="$(pars_avan_resolve_package "${_pa_dir}" "${_pa_seed}")" || _pa_pick=""
         if [[ -z "${_pa_pick}" ]]; then
             IW_PA_CODE="404"
-            blog "pars avan: no candidate answered 200 under ${_pa_dir}"
+            blog "pars avan: no candidate answered 200 under ${_dir}"
             return 1
         fi
     fi
 
-    # The resolver only returns a candidate that answered 200/206, and a URL
-    # given directly in VERSION is probed here so the mark is never assumed.
     if [[ "${ICEWARP_PARS_AVAN_URL}" == *.tar.gz ]]; then
         probe_url "${_pa_pick}" 1
         IW_PA_CODE="${PROBE_CODE}"
@@ -2636,16 +2641,13 @@ probe_pars_avan() {
     fi
 
     IW_PA_OK=1
+    IW_PA_URL="${_pa_pick}"
     IW_PA_FILE="${_pa_pick##*/}"
 
-    # The mirror's filename may omit the build suffix, so read the real
-    # version from the folder name inside the archive.
-    # with_auth=1: the mirror answers 401 without the credentials.
+    # Read the real build from inside the archive; the filename may omit it.
     local _ver=""
     _ver="$(get_exact_remote_version "${_pa_pick}" 1)"
-
     if [[ -z "${_ver}" ]]; then
-        # Fall back to the filename when the probe could not be read.
         _ver="${IW_PA_FILE#IceWarpServer-}"
         if [[ "${_ver}" != "${IW_PA_FILE}" ]]; then
             _ver="${_ver%_RHEL9_x64.tar.gz}"
@@ -2656,7 +2658,6 @@ probe_pars_avan() {
     IW_PA_VERSION="${_ver}"
     blog "pars avan: file=${IW_PA_FILE} exact_version=${IW_PA_VERSION}"
 
-    # Branch gate: never offer a package from a different major branch.
     if (( IW_INSTALLED == 1 )); then
         local _ib="" _pb=""
         branch_of "${IW_VERSION}" _ib
@@ -2770,6 +2771,14 @@ update_agent() {
     # Warm the DNS cache before probing. On networks with slow resolvers
     # (e.g. inside Iran) the first lookup alone can exceed a few seconds.
     getent hosts parsavan.com >/dev/null 2>&1
+
+    # Credentials BEFORE any probe. ParsAvan answers 401 without them, and a
+    # 401 was being reported as "Reachable - Not Found" while Option 1 - which
+    # does ask for them - listed the very same package.
+    if ! _dl_creds_ensure >/dev/null 2>&1; then
+        add_output_line "[WARN] Download credentials unavailable - the ParsAvan"
+        add_output_line "[WARN] mirror cannot be checked without them."
+    fi
 
     probe_official_repo
     probe_pars_avan
@@ -3327,6 +3336,31 @@ pars_avan_candidates() {
 }
 
 # ---------------------------------------------------------------------------
+# pars_avan_list_packages <dir-url> [with_auth] - the ONE ParsAvan list.
+#
+# Prints "version|filename|url" for every package that really answers, newest
+# first. Both menu items call this so they can never drift apart again:
+# Option 1 renders these rows, Option 2 takes the first line as its default.
+# The manifest names the candidates; each one is probed before being offered,
+# so a stale or renamed entry simply drops out instead of failing the mirror.
+# ---------------------------------------------------------------------------
+pars_avan_list_packages() {
+    local _dir="${1%/}" _auth="${2:-1}" _manifest="" _v="" _url="" _code=""
+
+    _manifest="$(pars_avan_versions_from_manifest "${_dir}" 2>/dev/null)" || _manifest=""
+    [[ -n "${_manifest}" ]] || return 1
+
+    while IFS= read -r _v; do
+        [[ -z "${_v}" ]] && continue
+        _url="${_dir}/IceWarpServer-${_v}_RHEL9_x64.tar.gz"
+        _code="$(_http_code_of "${_url}" "${_auth}")"
+        case "${_code}" in
+            200|206) printf '%s|%s|%s\n' "${_v}" "${_url##*/}" "${_url}" ;;
+        esac
+    done <<< "${_manifest}"
+    return 0
+}
+# ---------------------------------------------------------------------------
 # pars_avan_resolve_package <dir-url> <seed-version> - the newest package.
 #
 # The manifest is the list of what the mirror SHOULD hold, but it can lag
@@ -3560,38 +3594,26 @@ action_check_versions() {
     fi
 
     if (( _cred_ok == 1 )); then
-        # The VERSION manifest is the ONLY source for ParsAvan: directory
-        # listing is disabled (403) and the patch-less fixed file no longer
-        # exists, so a name that is not in the manifest is simply not there.
-        local _manifest=""
-        if _manifest="$(pars_avan_versions_from_manifest "${_pa_dir}")"; then
-            add_output_line "[OK] ParsAvan: VERSION manifest lists $(printf '%s\n' "${_manifest}" | grep -c .) build(s)."
-        else
-            _manifest=""
-            add_output_line "[WARN] ParsAvan VERSION manifest unreadable - the ParsAvan table will be empty."
-            add_output_line "[INFO] The manifest needs Basic Auth: ${_pa_dir%/}/VERSION"
-        fi
+        # ONE implementation for both menu items: pars_avan_list_packages reads
+        # the operator manifest, probes every candidate and prints what really
+        # answers. Option 1 renders these rows; Option 2 takes the first one.
+        local _pa_list="" _pv="" _pf="" _pu=""
+        _pa_list="$(pars_avan_list_packages "${_pa_dir}" 1 2>/dev/null)" || _pa_list=""
 
-        local _want_name="" _url_cand=""
-        if [[ -n "${_manifest}" ]]; then
-            while IFS= read -r _cand; do
-                [[ -z "${_cand}" ]] && continue
-                _want_name="IceWarpServer-${_cand}_RHEL9_x64.tar.gz"
-                _key="ParsAvan|${_want_name}"
+        if [[ -n "${_pa_list}" ]]; then
+            add_output_line "[OK] ParsAvan: $(printf '%s\n' "${_pa_list}" | grep -c .) package(s) available."
+            while IFS='|' read -r _pv _pf _pu; do
+                [[ -z "${_pf}" ]] && continue
+                _key="ParsAvan|${_pf}"
                 [[ -n "${_have[${_key}]:-}" ]] && continue
-                _url_cand="${_pa_dir%/}/${_want_name}"
-                _probe="$(_http_code_of "${_url_cand}" 1)"
-                case "${_probe}" in
-                    200|206)
-                        _have["${_key}"]=1
-                        _exact="$(archive_exact_version "${_url_cand}" 1)" || _exact="${_cand}"
-                        _pa_rows+=("${_exact}|${_want_name}|${_url_cand}")
-                        add_output_line "[OK] ParsAvan: ${_want_name} (v${_exact})."
-                        ;;
-                    404) : ;;   # listed but not uploaded - skip quietly
-                    *)   add_output_line "[WARN] ParsAvan: ${_want_name} returned HTTP ${_probe}." ;;
-                esac
-            done <<< "${_manifest}"
+                _have["${_key}"]=1
+                _exact="$(archive_exact_version "${_pu}" 1)" || _exact="${_pv}"
+                _pa_rows+=("${_exact}|${_pf}|${_pu}")
+                add_output_line "[OK] ParsAvan: ${_pf} (v${_exact})."
+            done <<< "${_pa_list}"
+        else
+            add_output_line "[WARN] ParsAvan: no package answered (manifest unreadable or empty)."
+            add_output_line "[INFO] The manifest needs Basic Auth: ${_pa_dir%/}/VERSION"
         fi
 
         if (( ${#_pa_rows[@]} == 0 )); then

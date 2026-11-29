@@ -7,6 +7,20 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- **Option 2 finds ParsAvan at last, because it now asks for credentials.**
+  `update_agent` probed the mirror without calling `_dl_creds_ensure`, so every
+  request went out unauthenticated, ParsAvan answered 401, and the report said
+  "Reachable - Not Found" while Option 1 - which does ask - listed the same
+  package. Credentials are now resolved before any probe, and an unavailable
+  credential set is reported as such instead of as a missing file.
+- **One ParsAvan resolver for both menu items.** Option 1 and Option 2 had
+  separate ParsAvan code and drifted: the list worked in one and not the other.
+  `pars_avan_list_packages` is now the single implementation - it reads the
+  operator manifest, probes every candidate and prints only what really answers.
+  Option 1 renders those rows; `probe_pars_avan` takes the first one, so the two
+  cannot disagree again. A stale manifest entry is skipped rather than failing
+  the mirror.
+
 - **Option 2 finds ParsAvan again.** `probe_pars_avan` asked the manifest for one
   filename and trusted it, so a stale entry such as `14.3.0` (a file that no
   longer exists) produced `[FAIL] ... Reachable - Not Found`. The new
