@@ -7,6 +7,25 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- **A stale package URL in `VERSION` can no longer fail the mirror.** The
+  shipped tarball was built on 2026-11-08 while `VERSION` was updated on
+  2026-11-29, so the deployed copy still pointed at
+  `IceWarpServer-14.3.0_RHEL9_x64.tar.gz` - a file the mirror renamed to
+  `...14.3.0.14...`. `probe_pars_avan` took that URL verbatim and reported
+  `package not found (HTTP 404)` even though the correct build was there.
+  A VERSION that names a FILE is now treated as a hint: the file is probed
+  first, and when it does not answer the manifest in the same directory
+  decides, exactly as Option 1 does. The reason line quotes the status the
+  shipped URL really returned, so a 401 is never described as a rename.
+- **Option 1 proves it downloads the manifest.** The pane now prints the
+  manifest URL, the HTTP status it answered and the raw versions it held
+  (`[DEBUG] Remote VERSION file content: 14.3.0.14 14.3.0.13`) above the
+  tables. Those lines are emitted AFTER `LOG_BUFFER` is cleared, because a
+  line added before the reset never reached the screen.
+- **Two digits, no Enter.** The row reader is `read -n 2 -s -r` with a short
+  timeout, so `6` selects immediately and `12` selects row twelve. The typed
+  digits are echoed for a moment before the pane is redrawn, instead of the
+  blocking `read` that waited for a newline.
 - **Option 2 told the truth about ParsAvan: the probe is now instrumented.**
   The report could only say "Reachable - Not Found", which is the same line for
   a missing file, a rejected password and a dead host - and it was wrong. A live

@@ -2666,7 +2666,57 @@ probe_pars_avan() {
     _pa_trace "creds" "user=${AUTH_USER}" "present"
 
     if [[ "${ICEWARP_PARS_AVAN_URL}" == *.tar.gz ]]; then
+        # A VERSION that names a FILE is only a hint: the mirror renames
+        # packages whenever a build is re-uploaded, so a shipped filename
+        # can be stale before the tarball that carries it is even unpacked.
+        # Probing it verbatim is how a stale value became a permanent 404.
+        # The file is tried first, and when it is not there the manifest in
+        # the SAME directory decides - the same list Option 1 renders.
         _pa_pick="${ICEWARP_PARS_AVAN_URL}"
+        local _hint_dir="" _hint_test=""
+        _hint_dir="${_pa_pick%/*}"
+        probe_url "${_pa_pick}" 1
+        _hint_test="${PROBE_CODE}"
+        _pa_trace "version-file" "${_pa_pick}" "${_hint_test}"
+        if [[ "${_hint_test}" != "200" && "${_hint_test}" != "206" ]]; then
+            _pa_pick=""
+            _dir="${_hint_dir}"
+            if [[ -n "${_dir}" ]]; then
+                _first="$(pars_avan_list_packages "${_dir}" 1 2>/dev/null | head -n 1)" || _first=""
+                [[ -n "${_first}" ]] && _pa_pick="${_first##*|}"
+                if [[ -z "${_pa_pick}" ]]; then
+                    _pa_pick="$(pars_avan_resolve_package "${_dir}" "${TARGET_VERSION:-}" 2>/dev/null)" || _pa_pick=""
+                fi
+            fi
+            if [[ -z "${_pa_pick}" ]]; then
+                local _hf="" _why=""
+                _hf="$(pars_avan_manifest_code)"
+                _pa_trace "fallback" "${_dir}" "no-package"
+                # Report what the SHIPPED url actually answered, not an
+                # assumed 404: a listed file that answers 401 is a password
+                # problem and must never be described as a renamed package.
+                case "${_hint_test}" in
+                    404) _why="the URL named in VERSION does not exist (HTTP 404)" ;;
+                    401) _why="the URL named in VERSION needs credentials (HTTP 401)" ;;
+                    403) _why="the URL named in VERSION is forbidden (HTTP 403)" ;;
+                    000|*) _why="the URL named in VERSION gave no reply (${_hint_test})" ;;
+                esac
+                case "${_hf}" in
+                    401) IW_PA_CODE="401"
+                         IW_PA_MSG="${_why}; the manifest rejected the credentials (HTTP 401)" ;;
+                    403) IW_PA_CODE="403"
+                         IW_PA_MSG="${_why}; the manifest refused the request (HTTP 403)" ;;
+                    000) IW_PA_CODE="000"
+                         IW_PA_MSG="${_why}; ${_dir} gave no reply" ;;
+                    *)   IW_PA_CODE="404"
+                         IW_PA_MSG="${_why}; no other package in the manifest exists" ;;
+                esac
+                blog "pars avan: shipped=${_hint_test} manifest=${_hf} - nothing under ${_dir}"
+                return 1
+            fi
+            _pa_trace "recovered" "${_pa_pick}" "manifest"
+            blog "pars avan: shipped URL was stale, manifest resolved ${_pa_pick}"
+        fi
     else
         _first="$(pars_avan_list_packages "${_dir}" 1 2>/dev/null | head -n 1)" || _first=""
         if [[ -n "${_first}" ]]; then
@@ -2749,59 +2799,6 @@ probe_pars_avan() {
             return 1
         fi
     fi
-    return 0
-}
-
-# ------------------------------------------------------------
-# read_menu_number <max> <outvar> - choose a row with ONE keypress.
-#
-# The TUI runs -icanon -echo, but a plain `read -r` still waits for a
-# newline, so picking a row meant typing the digit and THEN pressing Enter.
-# That is the "extra Enter" this removes: `read -n 1 -s -r` returns on the
-# first byte, and a second digit is only collected when the list is wide
-# enough to need one, within a short window. Choosing from nine rows never
-# waits at all.
-#
-# Sets <outvar> to the digits typed, or to an empty string when Enter was
-# pressed. A non-digit key is handed back unchanged so the caller reports it
-# as an invalid selection instead of silently ignoring it.
-# ------------------------------------------------------------
-read_menu_number() {
-    local _max="$1" _out="$2" _ch="" _rc=0 _buf=""
-    local _wait="${UA_DIGIT_WAIT:-0.45}"
-
-    IFS= read -rsn1 _ch < /dev/tty
-    _rc=$?
-    if (( _rc != 0 )); then
-        printf -v "${_out}" '%s' ""
-        return 0
-    fi
-
-    case "${_ch}" in
-        [0-9])
-            _buf="${_ch}"
-            # Only a number that can still grow waits for another digit.
-            if (( _max > 9 )); then
-                while :; do
-                    _ch=""
-                    IFS= read -rsn1 -t "${_wait}" _ch < /dev/tty || break
-                    case "${_ch}" in
-                        [0-9]) _buf+="${_ch}" ;;
-                        *)     break ;;   # timeout or another key: done
-                    esac
-                    if (( 10#${_buf} >= _max )) && [[ "${_ch}" != "0" ]]; then
-                        break
-                    fi
-                done
-            fi
-            ;;
-        '')
-            _buf="" ;;                 # Enter: read -n1 yields an empty string
-        *)
-            _buf="${_ch}" ;;      # Esc or a letter: caller rejects it
-    esac
-
-    printf -v "${_out}" '%s' "${_buf}"
     return 0
 }
 
@@ -3436,57 +3433,6 @@ proxy_first_guard() {
     esac
 }
 # ---------------------------------------------------------------------------
-# previous_patch_versions <version> [count] - the N patch levels below <version>.
-#
-# The ParsAvan mirror carries every build under its full versioned name, so
-# the previous one or two patch levels are only found by asking for them.
-# The candidates are computed from whatever the official mirror listed as the
-# newest 14.3 build.
-# "14.3.0.15" with count 2 prints 14.3.0.14 then 14.3.0.13. A build with no
-# patch component has nothing below it and prints nothing.
-# ---------------------------------------------------------------------------
-previous_patch_versions() {
-    local _v="$1" _n="${2:-2}" _branch="" _patch="" _i=0 _out=""
-
-    # Branch = first two components (14.3); the rest is the build path.
-    _branch="$(printf '%s' "${_v}" | awk -F. '{print $1"."$2}')"
-    [[ -n "${_branch}" ]] || return 1
-
-    # The last component is the patch. git-less maths: strip a trailing ANB
-    # number and decrement it, keeping the middle components intact.
-    _patch="$(printf '%s' "${_v}" | sed -E 's/^[0-9]+\.[0-9]+\.?//; s/^([0-9]+\.)*([0-9]+)$/\2/')"
-    [[ "${_v}" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
-
-    local _mid="" _numpad=""
-    _mid="$(printf '%s' "${_v}" | awk -F. '{for(i=3;i<NF;i++) printf "%s.", $i}')"
-    _patch="$(printf '%s' "${_v}" | awk -F. '{print $NF}')"
-    [[ "${_patch}" =~ ^[0-9]+$ ]] || return 1
-
-    for (( _i = 1; _i <= _n; _i++ )); do
-        local _p=$(( 10#${_patch} - _i ))
-        (( _p < 0 )) && break
-        printf '%s%s%d\n' "${_branch}." "${_mid}" "${_p}"
-    done
-    return 0
-}
-
-# ---------------------------------------------------------------------------
-# pars_avan_candidates <latest-14.3-version> [extra-count]
-# Print the exact filenames to probe on the ParsAvan mirror: the computed
-# previous patches only. The old patch-less "fixed" name is gone - every
-# package on that mirror now carries its full version.
-# ---------------------------------------------------------------------------
-pars_avan_candidates() {
-    local _v="$1" _n="${2:-2}" _pv=""
-
-    while IFS= read -r _pv; do
-        [[ -z "${_pv}" ]] && continue
-        printf 'IceWarpServer-%s_RHEL9_x64.tar.gz\n' "${_pv}"
-    done < <(previous_patch_versions "${_v}" "${_n}")
-    return 0
-}
-
-# ---------------------------------------------------------------------------
 # pars_avan_list_packages <dir-url> [with_auth] - the ONE ParsAvan list.
 #
 # Prints "version|filename|url" for every package that really answers, newest
@@ -3725,6 +3671,8 @@ action_check_versions() {
     local _pa_dir="" _official_rows=() _pa_rows=() _all=()
     local _url="" _existing="" _dup=0 _cred_ok=0 _probe="" _file="" _exact=""
     local _latest143="" _cand="" _key="" _seen=""
+    # Raw manifest evidence for the [DEBUG] lines printed with the tables.
+    local _raw_manifest="" _mf_status=""
     local -A _have=()
 
     # VERSION ships the authoritative mirror URLs; fetch only that tiny file.
@@ -3819,6 +3767,17 @@ action_check_versions() {
         # the operator manifest, probes every candidate and prints what really
         # answers. Option 1 renders these rows; Option 2 takes the first one.
         local _pa_list="" _pv="" _pf="" _pu=""
+        # Prove the list is DOWNLOADED, not hardcoded: keep what the
+        # manifest actually answered and the raw versions it held.
+        _raw_manifest=""
+        _mf_status=""
+        _mf_status="$(pars_avan_manifest_code)"
+        _raw_manifest="$(pars_avan_versions_from_manifest "${_pa_dir}" 2>/dev/null)" || _raw_manifest=""
+        # Captured here, PRINTED after the pane is cleared further down:
+        # LOG_BUFFER is reset when the tables are drawn, so a line added
+        # now would be wiped before the operator ever saw it.
+        _mf_status="$(pars_avan_manifest_code)"
+        _raw_manifest="$(pars_avan_versions_from_manifest "${_pa_dir}" 2>/dev/null)" || _raw_manifest=""
         _pa_list="$(pars_avan_list_packages "${_pa_dir}" 1 2>/dev/null)" || _pa_list=""
 
         if [[ -n "${_pa_list}" ]]; then
@@ -3871,6 +3830,14 @@ action_check_versions() {
     done < <(printf '%s\n' "${_pa_rows[@]}" | grep -v '^$' | sort -t'|' -k1,1Vr)
 
     LOG_BUFFER=()
+    # PROOF that the list is downloaded, printed above the tables.
+    # The pane was just cleared, so these lines survive to the screen.
+    add_output_line "[DEBUG] Manifest: ${_pa_dir%/}/VERSION -> HTTP ${_mf_status:-skipped}"
+    if [[ -n "${_raw_manifest}" ]]; then
+        add_output_line "[DEBUG] Remote VERSION file content: $(printf '%s' "${_raw_manifest}" | tr '\n' ' ')"
+    else
+        add_output_line "[DEBUG] Remote VERSION file content: <empty - mirror gave no versions>"
+    fi
     add_output_line ""
     add_output_line "--- Official Mirror ---"
     printf -v _line '%-4s | %-22s | %s' "No." "Exact Version" "Filename"
@@ -3912,17 +3879,28 @@ action_check_versions() {
     show_pane "Select a package to copy its URL (Enter to cancel)"
 
     # ---- 4. read the selection --------------------------------------------
-    # ONE keypress, no Enter. read_menu_number returns on the first byte and
-    # collects a second digit only when the list needs one, so picking a row
-    # never requires an extra Enter.
+    # NO Enter. `read -n 2 -s -r` returns as soon as two characters arrive OR
+    # the short timeout expires, whichever comes first, so typing "6" selects
+    # row 6 at once and typing "12" selects row 12 - one keystroke rule for
+    # both, with no newline to wait for.
+    #
+    # -s hides the input, so the digit is echoed by US on the prompt line and
+    # left visible for a moment before the pane is redrawn.
     local _input="" _stty_save=""
 
     _stty_save="$(stty -g 2>/dev/null </dev/tty || true)"
-    # -icanon + -echo: one byte at a time, and the digit is never echoed.
     stty -icanon -echo min 1 time 0 2>/dev/null </dev/tty || true
     printf 'Copy URL for package (1-%d), or press Enter to cancel: ' "${_count}" > /dev/tty
 
-    read_menu_number "${_count}" _input || _input=""
+    IFS= read -rsn2 -t 0.8 _input < /dev/tty || true
+    _input="${_input//[[:space:]]/}"
+
+    # Echo what was typed so the operator can see their choice being
+    # accepted, then pause briefly before the screen changes.
+    if [[ -n "${_input}" ]]; then
+        printf '%s' "${_input}" > /dev/tty
+        sleep 0.35 2>/dev/null || true
+    fi
 
     # Restore the TUI discipline and erase the prompt line.
     if [[ -n "${_stty_save}" ]]; then
@@ -3965,12 +3943,30 @@ action_check_versions() {
     # wrapped payload is silently discarded by most terminals, which looks
     # exactly like "clipboard not supported". The URL is printed regardless,
     # so a terminal that ignores the sequence still gets a usable answer.
-    local _encoded=""
-    if command -v base64 >/dev/null 2>&1; then
-        _encoded="$(printf '%s' "${_want_url}" | base64 -w 0 2>/dev/null)" || _encoded=""
+    # The payload is the URL and NOTHING else. It is built from ${_want_url}
+    # only - not from a menu label, not from a log line - so what the
+    # terminal receives can be decoded back into exactly the download link.
+    local _encoded="" _payload=""
+    _payload="${_want_url}"
+    if command -v base64 >/dev/null 2>&1 && [[ -n "${_payload}" ]]; then
+        _encoded="$(printf '%s' "${_payload}" | base64 -w 0 2>/dev/null)" || _encoded=""
+    fi
+    # Guard against a truncated or empty encoding: a wrapped payload is
+    # discarded by terminals, which looks identical to "unsupported".
+    if [[ -n "${_encoded}" ]]; then
+        case "${_encoded}" in
+            *[[:space:]]*) _encoded="" ;;   # whitespace means it wrapped
+        esac
     fi
     if [[ -n "${_encoded}" ]]; then
         printf '\033]52;c;%s\a' "${_encoded}" 2>/dev/null >/dev/tty || true
+    fi
+    # Written next to the agent as well: if OSC 52 does not reach the
+    # clipboard, the exact URL is still on disk and `cat` gets it out.
+    local _urlfile=""
+    _urlfile="${AGENT_DIR:-/root/agent}/last_url.txt"
+    if mkdir -p "${_urlfile%/*}" 2>/dev/null; then
+        printf '%s' "${_want_url}" > "${_urlfile}" 2>/dev/null || _urlfile=""
     fi
 
     # Instant return: the action ends here, with no extra prompt between the
@@ -3984,6 +3980,9 @@ action_check_versions() {
     add_output_line "[INFO] URL copied to clipboard (OSC 52)."
     add_output_line "[INFO] If the clipboard is empty, copy this URL manually:"
     add_output_line "${_want_url}"
+    if [[ -n "${_urlfile}" ]]; then
+        add_output_line "[INFO] The URL is also saved in ${_urlfile}"
+    fi
     add_output_line "[INFO] Install it with Option 2 -> 3) Enter Custom URL."
     show_pane "URL copied"
     return 0
