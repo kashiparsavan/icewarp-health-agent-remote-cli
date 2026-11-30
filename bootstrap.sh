@@ -112,6 +112,14 @@ ICEWARP_PARS_AVAN_URL=""
 # Probe results for the IceWarp installer menu.
 IW_OFF_OK=0; IW_OFF_VERSION=""; IW_OFF_FILE=""; IW_OFF_CODE=""; IW_OFF_OTHER=""
 IW_PA_OK=0;  IW_PA_VERSION="";  IW_PA_FILE="";  IW_PA_CODE=""; IW_PA_OTHER=""
+# Human-readable reason for the last ParsAvan failure. The status vocabulary
+# alone could not tell a missing file from a rejected password.
+IW_PA_MSG=""
+# ParsAvan package naming. The mirror names every build after its full
+# version; the prefix and suffix live here so the resolver builds a name in
+# exactly one place.
+PA_PKG_PREFIX="IceWarpServer-"
+PA_PKG_SUFFIX="_RHEL9_x64.tar.gz"
 # Absolute latest published by VERSION, and the branch-aware target actually
 # used for the header warning.
 VERSION_FILE_TARGET=""
@@ -2298,7 +2306,8 @@ split_mmp() {
 # are trusted.
 # ------------------------------------------------------------
 probe_url() {
-    local _url="$1" _auth="${2:-0}" _out=""
+    local _url="$1" _auth="${2:-0}" _out="" _c=""
+    local -a _cargs=()
 
     PROBE_CODE="000"
 
@@ -2306,34 +2315,62 @@ probe_url() {
         PROBE_CODE="nover"      # no URL to test - VERSION was not loaded
         return 1
     fi
-    if ! command -v wget >/dev/null 2>&1; then
+    if ! command -v wget >/dev/null 2>&1 && ! command -v curl >/dev/null 2>&1; then
         PROBE_CODE="nobinary"
         return 1
     fi
 
-    if (( _auth == 1 )); then
-        _out="$(wget -S -O /dev/null --timeout=10 --tries=1 \
-                    --header='Range: bytes=0-0' \
-                    --user="${AUTH_USER}" --password="${AUTH_PASS}" \
-                    "${_url}" 2>&1)"
-    else
-        _out="$(wget -S -O /dev/null --timeout=10 --tries=1 \
-                    --header='Range: bytes=0-0' \
-                    "${_url}" 2>&1)"
+    # wget is tried FIRST because dl.icewarp.com answers HTTP/0.9 and wget
+    # handles that natively. curl is the FALLBACK - and the PRIMARY probe on a
+    # host without wget.
+    #
+    # That fallback is the bug this fixes: the old function returned
+    # PROBE_CODE="nobinary" the moment wget was missing, so on a curl-only
+    # server Option 2 reported the ParsAvan mirror as unprobeable while
+    # Option 1 - which always used curl - listed the very same package.
+    # Two downloaders, two answers. Now there is one code path.
+    if command -v wget >/dev/null 2>&1; then
+        if (( _auth == 1 )) && [[ -n "${AUTH_USER}" ]]; then
+            _out="$(wget -S -O /dev/null --timeout=10 --tries=1 \
+                        --header='Range: bytes=0-0' \
+                        --user="${AUTH_USER}" --password="${AUTH_PASS}" \
+                        "${_url}" 2>&1)"
+        else
+            _out="$(wget -S -O /dev/null --timeout=10 --tries=1 \
+                        --header='Range: bytes=0-0' \
+                        "${_url}" 2>&1)"
+        fi
+
+        # 200/206 is tested FIRST. The Pars Avan mirror answers 401, then
+        # retries with the credentials and answers 206 - that is a SUCCESS.
+        if printf '%s' "${_out}" | grep -qE 'HTTP/1\.[01] (200|206)'; then
+            PROBE_CODE="200"
+        elif printf '%s' "${_out}" | grep -q 'HTTP/1\.[01] 404'; then
+            PROBE_CODE="404"
+        elif printf '%s' "${_out}" | grep -q 'HTTP/1\.[01] 401'; then
+            PROBE_CODE="401"
+        elif printf '%s' "${_out}" | grep -q 'HTTP/1\.[01] 403'; then
+            PROBE_CODE="403"
+        else
+            PROBE_CODE="000"    # timeout, DNS failure, connection refused...
+        fi
     fi
 
-    # 200/206 is tested FIRST. The Pars Avan mirror answers 401, then retries
-    # with the credentials and answers 206 - that exchange is a SUCCESS.
-    if printf '%s' "${_out}" | grep -qE 'HTTP/1\.[01] (200|206)'; then
-        PROBE_CODE="200"
-    elif printf '%s' "${_out}" | grep -q 'HTTP/1\.[01] 404'; then
-        PROBE_CODE="404"
-    elif printf '%s' "${_out}" | grep -q 'HTTP/1\.[01] 401'; then
-        PROBE_CODE="401"
-    elif printf '%s' "${_out}" | grep -q 'HTTP/1\.[01] 403'; then
-        PROBE_CODE="403"
-    else
-        PROBE_CODE="000"        # timeout, DNS failure, connection refused...
+    # curl covers the two cases wget cannot: no wget installed at all, and a
+    # reply wget could not classify (HTTP/0.9 arrives without a status line).
+    if [[ "${PROBE_CODE}" == "000" ]] && command -v curl >/dev/null 2>&1; then
+        _cargs=(--range 0-0 --max-time 20 -A 'Mozilla/5.0')
+        if (( _auth == 1 )) && [[ -n "${AUTH_USER}" ]]; then
+            _cargs+=(-u "${AUTH_USER}:${AUTH_PASS}")
+        fi
+        _c="$(curl -sL --http0.9 "${_cargs[@]}" \
+                  -o /dev/null -w '%{http_code}' "${_url}" 2>/dev/null)"
+        case "${_c}" in
+            200|206) PROBE_CODE="200" ;;
+            401)     PROBE_CODE="401" ;;
+            403)     PROBE_CODE="403" ;;
+            404)     PROBE_CODE="404" ;;
+        esac
     fi
 
     dbg "probe ${_url##*/} -> ${PROBE_CODE}"
@@ -2357,7 +2394,7 @@ probe_status() {
     fi
     case "${_code}" in
         404)      PST_COLOR="${A_YELLOW}"; PST_TEXT="Reachable - Not Found" ;;
-        401)      PST_COLOR="${A_RED}";    PST_TEXT="Auth Failed" ;;
+        401)      PST_COLOR="${A_RED}";    PST_TEXT="Reachable - Auth Failed (401)" ;;
         403)      PST_COLOR="${A_RED}";    PST_TEXT="Forbidden" ;;
         branch)   PST_COLOR="${A_YELLOW}"; PST_TEXT="Different major branch - not installable" ;;
         nover)    PST_COLOR="${A_RED}";    PST_TEXT="VERSION not loaded - no URL" ;;
@@ -2598,6 +2635,7 @@ probe_pars_avan() {
     IW_PA_FILE=""
     IW_PA_URL=""
     IW_PA_CODE="000"
+    IW_PA_MSG=""
 
     if [[ -z "${ICEWARP_PARS_AVAN_URL}" ]]; then
         IW_PA_CODE="nover"
@@ -2613,6 +2651,20 @@ probe_pars_avan() {
     # newest first. One implementation, so the two items cannot disagree.
     local _dir="${ICEWARP_PARS_AVAN_URL%/}" _first=""
     local _pa_dir="" _pa_seed="" _pa_pick=""
+    _pa_trace_reset
+    _pa_trace "url" "${ICEWARP_PARS_AVAN_URL}" "-"
+
+    # A credential pair that is still empty here is the single most likely
+    # reason for the failure, and it must not be reported as a missing file.
+    if [[ -z "${AUTH_USER}" || -z "${AUTH_PASS}" ]]; then
+        _pa_trace "creds" "${DL_CRED_FILE:-<none>}" "MISSING"
+        IW_PA_CODE="401"
+        IW_PA_MSG="no download credentials (see ${DL_CRED_FILE:-the credential file})"
+        blog "pars avan: no credentials - cannot authenticate"
+        return 1
+    fi
+    _pa_trace "creds" "user=${AUTH_USER}" "present"
+
     if [[ "${ICEWARP_PARS_AVAN_URL}" == *.tar.gz ]]; then
         _pa_pick="${ICEWARP_PARS_AVAN_URL}"
     else
@@ -2626,8 +2678,25 @@ probe_pars_avan() {
             _pa_pick="$(pars_avan_resolve_package "${_dir}" "${_pa_seed}" 2>/dev/null)" || _pa_pick=""
         fi
         if [[ -z "${_pa_pick}" ]]; then
-            IW_PA_CODE="404"
-            blog "pars avan: no candidate answered 200 under ${_dir}"
+            # NOT a 404 by assumption. The trace file holds the status the
+            # manifest actually answered - a 401 is a credential problem, 403
+            # is a refused listing, and only a real 404 is a missing file.
+            # The list is built in a $( ) subshell, so its variables never
+            # reach this process; the file is the only channel back.
+            local _mf=""
+            _mf="$(pars_avan_manifest_code)"
+            _pa_trace "resolve" "${_dir}" "no-package"
+            case "${_mf}" in
+                401) IW_PA_CODE="401"
+                     IW_PA_MSG="mirror rejected the credentials (HTTP 401 on VERSION)" ;;
+                403) IW_PA_CODE="403"
+                     IW_PA_MSG="mirror refused the request (HTTP 403 on VERSION)" ;;
+                000) IW_PA_CODE="000"
+                     IW_PA_MSG="no HTTP reply from ${_dir} (DNS, TLS or timeout)" ;;
+                *)   IW_PA_CODE="404"
+                     IW_PA_MSG="manifest answered ${_mf} but no listed package exists" ;;
+            esac
+            blog "pars avan: no candidate under ${_dir} (manifest=${_mf})"
             return 1
         fi
     fi
@@ -2635,7 +2704,17 @@ probe_pars_avan() {
     if [[ "${ICEWARP_PARS_AVAN_URL}" == *.tar.gz ]]; then
         probe_url "${_pa_pick}" 1
         IW_PA_CODE="${PROBE_CODE}"
-        [[ "${PROBE_CODE}" == "200" || "${PROBE_CODE}" == "206" ]] || return 1
+        _pa_trace "package" "${_pa_pick}" "${PROBE_CODE}"
+        if [[ "${PROBE_CODE}" != "200" && "${PROBE_CODE}" != "206" ]]; then
+            case "${PROBE_CODE}" in
+                401) IW_PA_MSG="package refused the credentials (HTTP 401)" ;;
+                403) IW_PA_MSG="package access forbidden (HTTP 403)" ;;
+                404) IW_PA_MSG="package not found (HTTP 404)" ;;
+                000) IW_PA_MSG="no reply from the mirror (DNS, TLS or timeout)" ;;
+                *)   IW_PA_MSG="unexpected reply ${PROBE_CODE}" ;;
+            esac
+            return 1
+        fi
     else
         IW_PA_CODE="200"
     fi
@@ -2670,6 +2749,59 @@ probe_pars_avan() {
             return 1
         fi
     fi
+    return 0
+}
+
+# ------------------------------------------------------------
+# read_menu_number <max> <outvar> - choose a row with ONE keypress.
+#
+# The TUI runs -icanon -echo, but a plain `read -r` still waits for a
+# newline, so picking a row meant typing the digit and THEN pressing Enter.
+# That is the "extra Enter" this removes: `read -n 1 -s -r` returns on the
+# first byte, and a second digit is only collected when the list is wide
+# enough to need one, within a short window. Choosing from nine rows never
+# waits at all.
+#
+# Sets <outvar> to the digits typed, or to an empty string when Enter was
+# pressed. A non-digit key is handed back unchanged so the caller reports it
+# as an invalid selection instead of silently ignoring it.
+# ------------------------------------------------------------
+read_menu_number() {
+    local _max="$1" _out="$2" _ch="" _rc=0 _buf=""
+    local _wait="${UA_DIGIT_WAIT:-0.45}"
+
+    IFS= read -rsn1 _ch < /dev/tty
+    _rc=$?
+    if (( _rc != 0 )); then
+        printf -v "${_out}" '%s' ""
+        return 0
+    fi
+
+    case "${_ch}" in
+        [0-9])
+            _buf="${_ch}"
+            # Only a number that can still grow waits for another digit.
+            if (( _max > 9 )); then
+                while :; do
+                    _ch=""
+                    IFS= read -rsn1 -t "${_wait}" _ch < /dev/tty || break
+                    case "${_ch}" in
+                        [0-9]) _buf+="${_ch}" ;;
+                        *)     break ;;   # timeout or another key: done
+                    esac
+                    if (( 10#${_buf} >= _max )) && [[ "${_ch}" != "0" ]]; then
+                        break
+                    fi
+                done
+            fi
+            ;;
+        '')
+            _buf="" ;;                 # Enter: read -n1 yields an empty string
+        *)
+            _buf="${_ch}" ;;      # Esc or a letter: caller rejects it
+    esac
+
+    printf -v "${_out}" '%s' "${_buf}"
     return 0
 }
 
@@ -2828,11 +2960,30 @@ update_agent() {
         add_output_line "[${A_GREEN}OK${A_OFF}] 2) Pars Avan Mirror"
         add_output_line "        Status: ${A_GREEN}Reachable - OK${A_OFF}"
         add_output_line "        Version: ${A_GREEN}${IW_PA_VERSION}${A_OFF} Found"
+        add_output_line "        URL: ${IW_PA_URL}"
     else
         add_output_line "[${pa_color}FAIL${A_OFF}] 2) Pars Avan Mirror"
         add_output_line "        Status: ${pa_color}${pa_status}${A_OFF}"
+        # The reason, in words. "Not Found" alone sent the operator hunting
+        # for a renamed file when the mirror had actually rejected the
+        # credentials, so the status is always accompanied by what it means.
+        [[ -n "${IW_PA_MSG}" ]] && add_output_line "        Reason: ${A_YELLOW}${IW_PA_MSG}${A_OFF}"
         if [[ "${IW_PA_CODE}" == "branch" && -n "${IW_PA_OTHER}" ]]; then
             add_output_line "        Newest: ${A_YELLOW}${IW_PA_OTHER}${A_OFF} (other branch)"
+        fi
+        # The debug trace: every URL that was tried and the status it gave.
+        local _tr="" _tl="" _tu="" _tc=""
+        _tr="$(_pa_trace_file)"
+        if [[ -r "${_tr}" ]] && [[ -s "${_tr}" ]]; then
+            add_output_line ""
+            add_output_line "[DEBUG] ParsAvan probe trace:"
+            while IFS='|' read -r _tl _tu _tc; do
+                [[ -z "${_tl}" ]] && continue
+                case "${_tl}" in
+                    creds) add_output_line "[DEBUG]   creds: ${_tu}" ;;
+                    *)     add_output_line "[DEBUG]   ${_tl}: ${_tu} -> HTTP ${_tc}" ;;
+                esac
+            done < "${_tr}"
         fi
     fi
     add_output_line ""
@@ -3347,13 +3498,17 @@ pars_avan_candidates() {
 pars_avan_list_packages() {
     local _dir="${1%/}" _auth="${2:-1}" _manifest="" _v="" _url="" _code=""
 
+    # A failed read is NOT classified here. The status it answered is already
+    # in the trace file, and the caller reads it from there - a variable set
+    # inside this subshell could never reach it anyway.
     _manifest="$(pars_avan_versions_from_manifest "${_dir}" 2>/dev/null)" || _manifest=""
     [[ -n "${_manifest}" ]] || return 1
 
     while IFS= read -r _v; do
         [[ -z "${_v}" ]] && continue
-        _url="${_dir}/IceWarpServer-${_v}_RHEL9_x64.tar.gz"
+        _url="${_dir}/${PA_PKG_PREFIX}${_v}${PA_PKG_SUFFIX}"
         _code="$(_http_code_of "${_url}" "${_auth}")"
+        _pa_trace "package" "${_url}" "${_code}"
         case "${_code}" in
             200|206) printf '%s|%s|%s\n' "${_v}" "${_url##*/}" "${_url}" ;;
         esac
@@ -3443,26 +3598,92 @@ _versions_from_text() {
 # the signal for the caller to fall back to probing fixed names.
 # ---------------------------------------------------------------------------
 pars_avan_versions_from_manifest() {
-    local _dir="${1%/}" _body="" _out=""
+    local _dir="${1%/}" _body="" _out="" _code="000" _resp=""
     local _url="${_dir}/VERSION"
+    local -a _creds=()
+
+    # Send Basic Auth ONLY when a credential pair exists. An empty pair used
+    # to be sent as "-u :" , which is a malformed header that some servers
+    # answer with 400 instead of a clean 401 - and that turned into "file not
+    # found" further down.
+    [[ -n "${AUTH_USER}" ]] && _creds=(-u "${AUTH_USER}:${AUTH_PASS}")
 
     if command -v curl >/dev/null 2>&1; then
-        _body="$(curl -sL --http0.9 --max-time 20 -A 'Mozilla/5.0' \
-                    -u "${AUTH_USER}:${AUTH_PASS}" "${_url}" 2>/dev/null)"
+        # Body AND status in ONE request: -w appends the code on its own line,
+        # so the manifest and the reason it could not be read never come from
+        # two different round trips.
+        _resp="$(curl -sL --http0.9 --max-time 20 -A 'Mozilla/5.0' \
+                    "${_creds[@]}" -w '\n%{http_code}' "${_url}" 2>/dev/null)"
+        case "${_resp}" in
+            *$'\n'*)
+                _code="${_resp##*$'\n'}"
+                _body="${_resp%$'\n'*}"
+                ;;
+            *)
+                _body="${_resp}"
+                ;;
+        esac
     fi
     if [[ -z "${_body}" ]] && command -v wget >/dev/null 2>&1; then
-        _body="$(wget -q -O - --timeout=20 \
-                    --user="${AUTH_USER}" --password="${AUTH_PASS}" \
-                    "${_url}" 2>/dev/null)"
+        local -a _wcreds=()
+        [[ -n "${AUTH_USER}" ]] && _wcreds=(--user="${AUTH_USER}" --password="${AUTH_PASS}")
+        _body="$(wget -q -O - --timeout=20 "${_wcreds[@]}" "${_url}" 2>&1)"
+        [[ -n "${_body}" ]] && [[ -z "${_code}" || "${_code}" == "000" ]] && _code="200"
     fi
+
+    [[ "${_code}" =~ ^[0-9][0-9][0-9]$ ]] || _code="000"
+    _pa_trace "manifest" "${_url}" "${_code}"
+
     [[ -n "${_body}" ]] || return 1
-    # A 401/403 page is not a manifest.
-    printf '%s' "${_body}" | grep -qiE '401 Unauthorized|403 Forbidden|^<!DOCTYPE|<html' && return 1
+    # An error PAGE (401/403/404) is not a manifest.
+    printf '%s' "${_body}" | grep -qiE '401 Unauthorized|403 Forbidden|404 Not Found|^<!DOCTYPE|<html' && return 1
 
     _out="$(printf '%s\n' "${_body}" | _versions_from_text | sort -uVr)"
     [[ -n "${_out}" ]] || return 1
     printf '%s\n' "${_out}"
     return 0
+}
+
+# ---------------------------------------------------------------------------
+# ParsAvan probe trace.
+#
+# The mirror failed twice on a live server while saying only "Reachable - Not
+# Found" - one message for a missing file, a wrong password and a dead host.
+# Every probe records "<label>|<url>|<status>" in a small file (a subshell
+# cannot append to an array in the caller), and the installer prints the
+# trace, so the exact request and the exact reply are visible.
+# ---------------------------------------------------------------------------
+_pa_trace_file() {
+    local _d="${TMP_DIR:-}"
+    [[ -n "${_d}" && -d "${_d}" ]] || _d="${AGENT_DIR:-/root/agent}/tmp"
+    [[ -d "${_d}" ]] || _d="${TMPDIR:-/tmp}"
+    printf '%s' "${_d}/.pa_probe.trace"
+}
+
+_pa_trace_reset() {
+    : > "$(_pa_trace_file)" 2>/dev/null || true
+}
+
+_pa_trace() {
+    local _label="$1" _url="$2" _code="$3"
+    printf '%s|%s|%s\n' "${_label}" "${_url}" "${_code}" \
+        >> "$(_pa_trace_file)" 2>/dev/null || true
+    blog "pars avan trace: ${_label} ${_url} -> ${_code}"
+}
+
+# pars_avan_manifest_code - the HTTP status of the LAST manifest read.
+# Reads the trace file rather than repeating the request, so the number
+# reported is the one that actually decided the outcome.
+pars_avan_manifest_code() {
+    local _f="" _label="" _url="" _code="" _last="000"
+    _f="$(_pa_trace_file)"
+    [[ -r "${_f}" ]] || { printf '000'; return 0; }
+    while IFS='|' read -r _label _url _code; do
+        [[ "${_label}" == "manifest" ]] || continue
+        _last="${_code}"
+    done < "${_f}"
+    [[ "${_last}" =~ ^[0-9][0-9][0-9]$ ]] || _last="000"
+    printf '%s' "${_last}"
 }
 
 # ---------------------------------------------------------------------------
@@ -3691,18 +3912,25 @@ action_check_versions() {
     show_pane "Select a package to copy its URL (Enter to cancel)"
 
     # ---- 4. read the selection --------------------------------------------
-    # The TUI runs -icanon -echo, so echo is switched off for the read and the
-    # answer is erased afterwards; a bare `read` here returned the line
-    # discipline buffer instead of the digits.
+    # ONE keypress, no Enter. read_menu_number returns on the first byte and
+    # collects a second digit only when the list needs one, so picking a row
+    # never requires an extra Enter.
     local _input="" _stty_save=""
+
     _stty_save="$(stty -g 2>/dev/null </dev/tty || true)"
-    stty -echo icanon 2>/dev/null </dev/tty || true
+    # -icanon + -echo: one byte at a time, and the digit is never echoed.
+    stty -icanon -echo min 1 time 0 2>/dev/null </dev/tty || true
     printf 'Copy URL for package (1-%d), or press Enter to cancel: ' "${_count}" > /dev/tty
-    IFS= read -r _input < /dev/tty || _input=""
-    [[ -n "${_stty_save}" ]] && stty "${_stty_save}" 2>/dev/null </dev/tty
+
+    read_menu_number "${_count}" _input || _input=""
+
+    # Restore the TUI discipline and erase the prompt line.
+    if [[ -n "${_stty_save}" ]]; then
+        stty "${_stty_save}" 2>/dev/null </dev/tty || true
+    fi
     stty -icanon -echo min 1 time 0 2>/dev/null </dev/tty || true
     printf '\r\033[2K' > /dev/tty
-
+    # Strip anything a terminal may still deliver around the digits.
     _input="${_input//[[:space:]]/}"
     _input="${_input//$'\r'/}"
     _input="${_input//$'\n'/}"
@@ -3712,6 +3940,7 @@ action_check_versions() {
         show_pane
         return 0
     fi
+    # The bound must be the list that was actually built, never a counter.
     if ! [[ "${_input}" =~ ^[0-9]+$ ]] || (( 10#${_input} < 1 || 10#${_input} > ${#_ord[@]} )); then
         add_output_line "[FAIL] Invalid selection: '${_input}' (expected 1-${_count})."
         show_pane "Invalid selection"
@@ -3720,8 +3949,10 @@ action_check_versions() {
     _input="$(( 10#${_input} ))"
 
     local _pick="${_ord[$((_input - 1))]}"
-    local _want_src="" _want_ver="" _want_file="" _want_url=""
-    IFS='|' read -r _want_src _want_ver _want_file _want_url <<< "${_pick}"
+    # The record is "source|version|filename|url"; the filename is already
+    # part of the URL, so it is parsed into _ and discarded.
+    local _want_src="" _want_ver="" _want_url=""
+    IFS='|' read -r _want_src _want_ver _ _want_url <<< "${_pick}"
 
     # ---- 5. copy the URL and leave ----------------------------------------
     # This action is a BROWSER. It never installs: installing from here would
@@ -3744,8 +3975,15 @@ action_check_versions() {
 
     # Instant return: the action ends here, with no extra prompt between the
     # selection and the menu.
+    #
+    # The URL gets its OWN line, with nothing before it and nothing after it.
+    # PuTTY does not implement OSC 52, so for those users the clipboard is
+    # never filled and this line is the whole feature - a URL surrounded by
+    # text cannot be selected with a double-click. The hint tells them so.
     add_output_line "[OK] Selected ${_want_ver} (${_want_src})."
-    add_output_line "[INFO] URL copied to clipboard: ${_want_url}"
+    add_output_line "[INFO] URL copied to clipboard (OSC 52)."
+    add_output_line "[INFO] If the clipboard is empty, copy this URL manually:"
+    add_output_line "${_want_url}"
     add_output_line "[INFO] Install it with Option 2 -> 3) Enter Custom URL."
     show_pane "URL copied"
     return 0

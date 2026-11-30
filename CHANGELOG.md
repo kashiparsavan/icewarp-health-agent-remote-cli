@@ -7,6 +7,33 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- **Option 2 told the truth about ParsAvan: the probe is now instrumented.**
+  The report could only say "Reachable - Not Found", which is the same line for
+  a missing file, a rejected password and a dead host - and it was wrong. A live
+  check shows `.../source/VERSION` answers **401** unauthenticated and the
+  directory **403**; it never answers 404. `probe_pars_avan` now records every
+  request (`<label>|<url>|<status>`) and prints it as a `[DEBUG]` trace, so the
+  exact URL and the exact HTTP status are on screen together with the reason:
+  `no download credentials`, `mirror rejected the credentials (HTTP 401 on
+  VERSION)`, `no HTTP reply (DNS, TLS or timeout)`. A 404 is reported only when
+  the manifest really answered 404. `pars_avan_manifest_code` reads the status
+  out of the trace file, because the list is built in a `$( )` subshell and its
+  variables cannot reach the caller.
+- **`probe_url` no longer depends on wget.** It returned `nobinary` the moment
+  wget was missing, so on a curl-only host Option 2 declared the mirror
+  unprobeable while Option 1 - which always used curl - listed the same
+  package. wget is still tried first (it handles dl.icewarp.com's HTTP/0.9),
+  and curl is the fallback for a missing wget *and* for a reply wget cannot
+  classify. One code path, one answer.
+- **Selecting a row no longer needs an Enter.** The reader put the terminal back
+  into `icanon` and did a blocking `read`, so choosing "3" meant pressing
+  "3" and then Enter. `read_menu_number` now returns on the first byte
+  (`read -n 1 -s -r`) and collects a second digit only when the list is wider
+  than nine, within a short window - a one-digit choice waits for nothing.
+- **The download URL is printed on a line of its own.** PuTTY does not
+  implement OSC 52, so for those operators the clipboard is never filled; a URL
+  wrapped in prose cannot be double-clicked. OSC 52 is still sent for terminals
+  that support it, and the fallback line is now exactly the URL.
 - **Option 2 finds ParsAvan at last, because it now asks for credentials.**
   `update_agent` probed the mirror without calling `_dl_creds_ensure`, so every
   request went out unauthenticated, ParsAvan answered 401, and the report said
