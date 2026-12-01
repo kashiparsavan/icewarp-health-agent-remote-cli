@@ -3926,6 +3926,40 @@ SEC_BUILD_PKGS=(
 # executables".
 SEC_BUILD_TOOLS=(gcc g++ make libtoolize autoconf automake)
 
+# CSF is a big Perl program and a minimal Rocky 9 install has no Perl at all.
+# Verified against the bundled csf-firewall-v15.10.tgz, whose csf.pl opens
+# with `use lib '/usr/local/csf/lib'` (the CORE module lib.pm), then needs
+# Net::CIDR::Lite, Crypt::CBC, GD::Graph, LWP::UserAgent and something to
+# serve HTTPS. Without them the binary installs and then cannot even print
+# its version: "Can't locate lib.pm in @INC". Package names map to modules
+# as follows (dnf, RHEL/Rocky 9):
+#   perl-core             -> lib.pm and the rest of the core modules
+#   perl-Net-CIDR-Lite    -> Net::CIDR::Lite      (required at load)
+#   perl-Crypt-CBC        -> Crypt::CBC           (DNS/CloudFlare helpers)
+#   perl-GDGraph          -> GD::Graph            (csf -g / lfd graphs)
+#   perl-libwww-perl      -> LWP::UserAgent      (RBL lookups, URLGet)
+#   perl-LWP-Protocol-https -> https support for LWP
+#   perl-IO-Socket-SSL    -> TLS for LWP and lfd
+#   perl-MIME-Base64      -> MIME::Base64
+#   perl-Net-SSLeay       -> the crypto library behind all of the above
+# epel-release is deliberately NOT here: it is added separately, because the
+# perl-* packages below come from the base AppStream repository, while GD
+# and some Net::* builds live in EPEL. Both are attempted, base first.
+SEC_CSF_PKGS=(
+    perl-core
+    perl-libwww-perl
+    perl-LWP-Protocol-https
+    perl-IO-Socket-SSL
+    perl-Net-SSLeay
+    perl-MIME-Base64
+    perl-Crypt-CBC
+    perl-Net-CIDR-Lite
+    perl-GDGraph
+)
+# Modules that must resolve after the install. A missing one is fatal and
+# named, instead of surfacing later as "Can't locate X.pm in @INC".
+SEC_CSF_MODULES=(lib Net::CIDR::Lite Crypt::CBC GD::Graph LWP::UserAgent)
+
 # The firewall package menu 8 installs. iptables-services is the right one
 # name for the job on RHEL/Rocky 9: it Requires iptables (so the binary comes
 # with it) and it owns the systemd unit that reloads the saved rules at boot.
@@ -5653,6 +5687,126 @@ action_web_ports() {
 }
 
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# _pkg_install_csf_deps - install CSF's Perl runtime and PROVE it loads.
+#
+# CSF is Perl and a minimal Rocky 9 has none of it. The install itself used
+# to succeed and then the binary was dead on arrival:
+#     Can't locate lib.pm in @INC ... at /sbin/csf line 30.
+# line 30 is `use lib '/usr/local/csf/lib'`, so EVERY CSF invocation fails,
+# including `csf -s` and `csf -f`. Nothing in the run said Perl was missing.
+#
+# Same discipline as the build tools: skip when already satisfied, import the
+# repository keys first, keep the dnf log, honour the exit status, then verify
+# by actually LOADING each module with perl rather than trusting dnf.
+# Returns 0 only when every module in SEC_CSF_MODULES compiles.
+# ---------------------------------------------------------------------------
+_pkg_install_csf_deps() {
+    local _m="" _rc=0 _log="" _missing=() _still=()
+    local -a _pkgs=()
+
+    TMP_DIR="${TMP_DIR:-${AGENT_DIR}/tmp}"
+    mkdir -p "${TMP_DIR}" 2>/dev/null
+    _log="${TMP_DIR}/dnf-csf-deps.log"
+
+    if ! command -v perl >/dev/null 2>&1; then
+        add_output_line "[WARN] perl is not installed - the whole CSF package set is needed."
+    else
+        # Something to do? A module that compiles needs no package.
+        for _m in "${SEC_CSF_MODULES[@]}"; do
+            perl -e "use ${_m};" >/dev/null 2>&1 || _missing+=("${_m}")
+        done
+        if (( ${#_missing[@]} == 0 )); then
+            add_output_line "[OK] CSF Perl modules already present: ${SEC_CSF_MODULES[*]}"
+            return 0
+        fi
+        add_output_line "[INFO] Missing Perl modules: ${_missing[*]}"
+    fi
+
+    if ! command -v dnf >/dev/null 2>&1; then
+        add_output_line "[FAIL] dnf is not available - cannot install the CSF dependencies."
+        return 1
+    fi
+
+    # ---- signature trust, decided from the keyring (never from the log) --
+    local -a _dnf_args=()
+    local _gpg_off=0 _keys_trusted=0
+    if _dnf_repo_keys_import; then
+        _keys_trusted=1
+        add_output_line "[OK] Repository GPG keys imported."
+    elif _dnf_repo_keys_present; then
+        _keys_trusted=1
+        add_output_line "[OK] Repository GPG keys already trusted."
+    fi
+    if [[ "${DNF_NOGPGCHECK}" == "1" ]]; then
+        _dnf_args+=(--nogpgcheck)
+        _gpg_off=1
+        add_output_line "[WARN] DNF_NOGPGCHECK=1 - RPM signatures will NOT be verified."
+    elif (( _keys_trusted == 0 )); then
+        _dnf_args+=(--nogpgcheck)
+        _gpg_off=1
+        add_output_line "[WARN] No usable repository signing key - signatures will NOT be verified."
+    fi
+
+    # ---- 1) the base-repository set --------------------------------------
+    show_pane "Installing CSF dependencies..."
+    : > "${_log}" 2>/dev/null
+    _pkgs=("${SEC_CSF_PKGS[@]}")
+    add_output_line "[INFO] Packages: ${_pkgs[*]}"
+    _dnf_install_pkgs "${_log}" "${_dnf_args[@]}" "${_pkgs[@]}"
+    _rc=$?
+
+    # ---- 2) EPEL, only for what is not already satisfied ----------------
+    # GD and a few Net::* builds are EPEL-only. EPEL is installed LAST so a
+    # broken or slow EPEL mirror cannot block the base packages, which are
+    # what make `csf -v` work at all.
+    if (( _rc != 0 )) || ! perl -e "use GD::Graph;" >/dev/null 2>&1; then
+        add_output_line "[INFO] Installing epel-release for the remaining modules..."
+        local _elog="${TMP_DIR}/dnf-epel.log"
+        : > "${_elog}" 2>/dev/null
+        _dnf_install_pkgs "${_elog}" "${_dnf_args[@]}" epel-release
+        local _erc=$?
+        if (( _erc == 0 )); then
+            _dnf_install_pkgs "${_log}" "${_dnf_args[@]}" "${_pkgs[@]}"
+            _rc=$?
+        else
+            add_output_line "[WARN] epel-release could not be installed (exit ${_erc})."
+            add_output_line "[INFO] perl-GDGraph may stay unavailable - see the note at the end."
+            _dnf_log_tail "${_elog}" 10
+        fi
+    fi
+
+    # ---- 3) prove it: load every module with perl -----------------------
+    if command -v perl >/dev/null 2>&1; then
+        for _m in "${SEC_CSF_MODULES[@]}"; do
+            perl -e "use ${_m};" >/dev/null 2>&1 || _still+=("${_m}")
+        done
+    else
+        _still=("${SEC_CSF_MODULES[@]}")
+    fi
+
+    if (( ${#_still[@]} > 0 )); then
+        add_output_line ""
+        add_output_line "[FAIL] Perl module(s) still missing: ${_still[*]}"
+        if (( _rc == 124 )); then
+            add_output_line "[FAIL] dnf timed out after ${DNF_TIMEOUT}s - a slow mirror."
+        fi
+        _dnf_log_tail "${_log}" 20
+        add_output_line "[INFO] CSF cannot run without them: /sbin/csf dies at"
+        add_output_line "[INFO] the 'use lib' line with: Can't locate lib.pm in @INC."
+        add_output_line "[INFO] Install them manually, then retry this menu item:"
+        add_output_line "       dnf install -y epel-release"
+        add_output_line "       dnf install -y ${SEC_CSF_PKGS[*]}"
+        return 1
+    fi
+
+    add_output_line "[OK] CSF Perl modules verified: ${SEC_CSF_MODULES[*]}"
+    if (( _gpg_off == 1 )); then
+        add_output_line "[INFO] Re-enable RPM verification when convenient:"
+        add_output_line "       rpm --import /etc/pki/rpm-gpg/RPM-GPG-KEY-Rocky-*"
+    fi
+    return 0
+}
 # install_csf — replace firewalld with CSF.
 # ---------------------------------------------------------------------------
 install_csf() {
@@ -5667,6 +5821,17 @@ install_csf() {
     else
         add_output_line "[INFO] firewalld is not installed - nothing to disable."
         show_pane
+    fi
+
+    # PERL FIRST. CSF is a Perl program and a minimal Rocky 9 ships no Perl
+    # at all, so the installer used to complete and then leave a binary that
+    # died at its own `use lib` line. Dependencies must exist BEFORE
+    # install.sh runs, because install.sh itself cannot fix that afterwards.
+    if ! _pkg_install_csf_deps; then
+        add_output_line "[FAIL] CSF dependencies are missing - installation aborted."
+        add_output_line "[INFO] Check Perl with: perl -e 'use lib;'"
+        show_pane "Failed"
+        return 1
     fi
 
     if ! fetch_and_extract_security_sources; then
@@ -5696,14 +5861,33 @@ install_csf() {
     stream_cmd --keep 1 sh -c "cd '$(dirname "${_sh}")' && sh ./install.sh"
 
     add_output_line ""
-    if command -v csf >/dev/null 2>&1; then
-        add_output_line "[OK] CSF installed. Next: menu item 'Configure CSF'."
-        show_pane "CSF installed"
-        return 0
+    if ! command -v csf >/dev/null 2>&1; then
+        add_output_line "[FAIL] csf command not found after the installer finished."
+        show_pane "Failed"
+        return 1
     fi
-    add_output_line "[FAIL] csf command not found after the installer finished."
-    show_pane "Failed"
-    return 1
+
+    # PROVE the binary RUNS. `command -v` only proves the file exists, and a
+    # broken Perl environment leaves it exactly there while every call fails
+    # with "Can't locate lib.pm in @INC" - which is how this was discovered.
+    local _cv="" _crc=0 _cline=""
+    _cv="$(csf -v 2>&1)"
+    _crc=$?
+    if (( _crc != 0 )) || printf '%s' "${_cv}" | grep -qiE "Can't locate|BEGIN failed"; then
+        add_output_line "[FAIL] csf is installed but cannot run (exit ${_crc})."
+        add_output_line "[INFO] ${_cv}"
+        add_output_line "[FAIL] Check Perl dependencies: csf needs perl-core,"
+        add_output_line "[FAIL] perl-Net-CIDR-Lite, perl-Crypt-CBC, perl-GDGraph"
+        add_output_line "[FAIL] and perl-libwww-perl. Install them and retry:"
+        add_output_line "       dnf install -y ${SEC_CSF_PKGS[*]}"
+        show_pane "Failed"
+        return 1
+    fi
+    _cline="$(printf '%s' "${_cv}" | head -n 1)"
+    add_output_line "[OK] CSF installed and verified: ${_cline}"
+    add_output_line "[OK] Next: menu item 15) Configure CSF."
+    show_pane "CSF installed"
+    return 0
 }
 
 # ---------------------------------------------------------------------------

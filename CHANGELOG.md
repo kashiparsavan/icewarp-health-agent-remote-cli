@@ -7,6 +7,30 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- **CSF installs its Perl runtime before the installer runs.** The install
+  succeeded and left a binary that could not start:
+
+  ```
+  Can't locate lib.pm in @INC ... at /sbin/csf line 30.
+  ```
+
+  Line 30 is `use lib '/usr/local/csf/lib'` - a **core** Perl module - so a
+  minimal Rocky 9 with no Perl loses every CSF command, including `csf -s` and
+  `csf -f`. `_pkg_install_csf_deps` now runs before `install.sh` and installs
+  the set the bundled `csf.pl` actually opens with: `perl-core`,
+  `perl-Net-CIDR-Lite`, `perl-Crypt-CBC`, `perl-GDGraph`, `perl-libwww-perl`,
+  `perl-LWP-Protocol-https`, `perl-IO-Socket-SSL`, `perl-Net-SSLeay` and
+  `perl-MIME-Base64`. `epel-release` is added separately and **after** the base
+  set, so a slow EPEL mirror cannot block what makes `csf -v` work.
+
+  The check is a real `perl -e "use <module>;"` per module, not a package
+  name, so a skipped package cannot pass. Failure names the missing modules and
+  prints the exact `dnf` command.
+
+  `install_csf` no longer trusts `command -v csf`: the file exists even when
+  Perl is broken. It runs `csf -v`, treats a non-zero exit or a
+  `Can't locate`/`BEGIN failed` line as failure, and stops with the package
+  list instead of leaving a dead firewall on the server.
 - **The security bundle password is resolved, not assumed.** `unzip` exited
   **82** on the CSF install - the code for a missing or wrong password - and
   the pane blamed "wrong password or corrupt download" when the real cause was
