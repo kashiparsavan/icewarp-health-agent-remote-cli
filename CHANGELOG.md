@@ -7,6 +7,28 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- **Option 2 no longer trusts any local package URL.** A `VERSION` that
+  names a `.tar.gz` is a stale artefact: the mirror renames every package
+  when a build is re-uploaded, so a shipped filename can be wrong before the
+  tarball carrying it is even unpacked. That is exactly what happened - an
+  old `linux-agent.tar.gz` still said `IceWarpServer-14.3.0_RHEL9_x64.tar.gz`
+  while the mirror held `14.3.0.14`, so every probe ended in
+  `package not found (HTTP 404)`. The value is now normalised to its
+  **directory** in `read_target_version`, the single place it is parsed, and
+  `probe_pars_avan` fetches the remote manifest fresh and probes the newest
+  build it lists. The patch level is never stripped.
+- **The installer downloads the URL the probe resolved.** `update_agent`
+  assigned `url="${ICEWARP_PARS_AVAN_URL}"` - the raw constant - so even a
+  successful probe would have downloaded the stale name. It now uses
+  `${IW_PA_URL}`, the file that actually answered 200.
+- **The clipboard fallback is spelled out for terminals without OSC 52.**
+  PuTTY cannot fill the clipboard, so the URL is written to
+  `/root/agent/last_url.txt` with a trailing newline and the pane prints
+  `[INFO] Terminal does not support clipboard. URL saved to …` plus the exact
+  `cat` command to copy it.
+- **Two digits, no Enter.** The row reader is `read -n 2 -s -r -t 1.5`: `6`
+  selects immediately, `12` selects row twelve, and the digits stay visible
+  briefly before the pane is redrawn.
 - **A stale package URL in `VERSION` can no longer fail the mirror.** The
   shipped tarball was built on 2026-11-08 while `VERSION` was updated on
   2026-11-29, so the deployed copy still pointed at

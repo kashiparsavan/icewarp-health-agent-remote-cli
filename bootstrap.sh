@@ -582,6 +582,19 @@ read_target_version() {
     fi
     [[ -z "$AGENT_VERSION" ]] && AGENT_VERSION="unknown"
 
+    # NORMALISE THE ParsAvan SOURCE TO A DIRECTORY, HERE AND ONLY HERE.
+    # A VERSION that names a .tar.gz is a stale artefact: the mirror renames
+    # every package when a build is re-uploaded, so a shipped filename can
+    # already be wrong by the time the tarball is unpacked (an old
+    # linux-agent.tar.gz still said 14.3.0 while the mirror held 14.3.0.14).
+    # Trimming it to its directory makes every consumer - the probe, the
+    # install URL, Option 1 - work from the manifest instead of a name.
+    if [[ "${ICEWARP_PARS_AVAN_URL}" == *.tar.gz ]]; then
+        local _pa_stale="${ICEWARP_PARS_AVAN_URL}"
+        ICEWARP_PARS_AVAN_URL="${ICEWARP_PARS_AVAN_URL%/*}/"
+        blog "version: ParsAvan URL was a package name (${_pa_stale##*/}); using the directory ${ICEWARP_PARS_AVAN_URL}"
+    fi
+
     # VERSION carries the ABSOLUTE latest build. On an installed server that is
     # only a valid target when it belongs to the SAME branch - IceWarp cannot
     # be upgraded across major branches (14.2 -> 14.3 is forbidden).
@@ -2637,25 +2650,12 @@ probe_pars_avan() {
     IW_PA_CODE="000"
     IW_PA_MSG=""
 
-    if [[ -z "${ICEWARP_PARS_AVAN_URL}" ]]; then
-        IW_PA_CODE="nover"
-        return 1
-    fi
-
-    # Credentials FIRST. Without them ParsAvan answers 401 and the probe
-    # looks like a missing file - which is exactly how this item showed
-    # "Reachable - Not Found" while Option 1 listed the same mirror fine.
+    # Credentials FIRST: ParsAvan answers 401 without them, and a 401 must
+    # never be reported as a missing file.
     _dl_creds_ensure >/dev/null 2>&1 || true
 
-    # Same list Option 1 renders: manifest candidates, each one probed,
-    # newest first. One implementation, so the two items cannot disagree.
-    local _dir="${ICEWARP_PARS_AVAN_URL%/}" _first=""
-    local _pa_dir="" _pa_seed="" _pa_pick=""
     _pa_trace_reset
-    _pa_trace "url" "${ICEWARP_PARS_AVAN_URL}" "-"
 
-    # A credential pair that is still empty here is the single most likely
-    # reason for the failure, and it must not be reported as a missing file.
     if [[ -z "${AUTH_USER}" || -z "${AUTH_PASS}" ]]; then
         _pa_trace "creds" "${DL_CRED_FILE:-<none>}" "MISSING"
         IW_PA_CODE="401"
@@ -2665,127 +2665,94 @@ probe_pars_avan() {
     fi
     _pa_trace "creds" "user=${AUTH_USER}" "present"
 
-    if [[ "${ICEWARP_PARS_AVAN_URL}" == *.tar.gz ]]; then
-        # A VERSION that names a FILE is only a hint: the mirror renames
-        # packages whenever a build is re-uploaded, so a shipped filename
-        # can be stale before the tarball that carries it is even unpacked.
-        # Probing it verbatim is how a stale value became a permanent 404.
-        # The file is tried first, and when it is not there the manifest in
-        # the SAME directory decides - the same list Option 1 renders.
-        _pa_pick="${ICEWARP_PARS_AVAN_URL}"
-        local _hint_dir="" _hint_test=""
-        _hint_dir="${_pa_pick%/*}"
-        probe_url "${_pa_pick}" 1
-        _hint_test="${PROBE_CODE}"
-        _pa_trace "version-file" "${_pa_pick}" "${_hint_test}"
-        if [[ "${_hint_test}" != "200" && "${_hint_test}" != "206" ]]; then
-            _pa_pick=""
-            _dir="${_hint_dir}"
-            if [[ -n "${_dir}" ]]; then
-                _first="$(pars_avan_list_packages "${_dir}" 1 2>/dev/null | head -n 1)" || _first=""
-                [[ -n "${_first}" ]] && _pa_pick="${_first##*|}"
-                if [[ -z "${_pa_pick}" ]]; then
-                    _pa_pick="$(pars_avan_resolve_package "${_dir}" "${TARGET_VERSION:-}" 2>/dev/null)" || _pa_pick=""
-                fi
-            fi
-            if [[ -z "${_pa_pick}" ]]; then
-                local _hf="" _why=""
-                _hf="$(pars_avan_manifest_code)"
-                _pa_trace "fallback" "${_dir}" "no-package"
-                # Report what the SHIPPED url actually answered, not an
-                # assumed 404: a listed file that answers 401 is a password
-                # problem and must never be described as a renamed package.
-                case "${_hint_test}" in
-                    404) _why="the URL named in VERSION does not exist (HTTP 404)" ;;
-                    401) _why="the URL named in VERSION needs credentials (HTTP 401)" ;;
-                    403) _why="the URL named in VERSION is forbidden (HTTP 403)" ;;
-                    000|*) _why="the URL named in VERSION gave no reply (${_hint_test})" ;;
-                esac
-                case "${_hf}" in
-                    401) IW_PA_CODE="401"
-                         IW_PA_MSG="${_why}; the manifest rejected the credentials (HTTP 401)" ;;
-                    403) IW_PA_CODE="403"
-                         IW_PA_MSG="${_why}; the manifest refused the request (HTTP 403)" ;;
-                    000) IW_PA_CODE="000"
-                         IW_PA_MSG="${_why}; ${_dir} gave no reply" ;;
-                    *)   IW_PA_CODE="404"
-                         IW_PA_MSG="${_why}; no other package in the manifest exists" ;;
-                esac
-                blog "pars avan: shipped=${_hint_test} manifest=${_hf} - nothing under ${_dir}"
-                return 1
-            fi
-            _pa_trace "recovered" "${_pa_pick}" "manifest"
-            blog "pars avan: shipped URL was stale, manifest resolved ${_pa_pick}"
-        fi
-    else
-        _first="$(pars_avan_list_packages "${_dir}" 1 2>/dev/null | head -n 1)" || _first=""
-        if [[ -n "${_first}" ]]; then
-            _pa_pick="${_first##*|}"
-        else
-            # Nothing in the manifest answered; fall back to the newest
-            # official build before giving up on the mirror.
-            _pa_seed="${TARGET_VERSION:-}"
-            _pa_pick="$(pars_avan_resolve_package "${_dir}" "${_pa_seed}" 2>/dev/null)" || _pa_pick=""
-        fi
-        if [[ -z "${_pa_pick}" ]]; then
-            # NOT a 404 by assumption. The trace file holds the status the
-            # manifest actually answered - a 401 is a credential problem, 403
-            # is a refused listing, and only a real 404 is a missing file.
-            # The list is built in a $( ) subshell, so its variables never
-            # reach this process; the file is the only channel back.
-            local _mf=""
-            _mf="$(pars_avan_manifest_code)"
-            _pa_trace "resolve" "${_dir}" "no-package"
-            case "${_mf}" in
-                401) IW_PA_CODE="401"
-                     IW_PA_MSG="mirror rejected the credentials (HTTP 401 on VERSION)" ;;
-                403) IW_PA_CODE="403"
-                     IW_PA_MSG="mirror refused the request (HTTP 403 on VERSION)" ;;
-                000) IW_PA_CODE="000"
-                     IW_PA_MSG="no HTTP reply from ${_dir} (DNS, TLS or timeout)" ;;
-                *)   IW_PA_CODE="404"
-                     IW_PA_MSG="manifest answered ${_mf} but no listed package exists" ;;
-            esac
-            blog "pars avan: no candidate under ${_dir} (manifest=${_mf})"
-            return 1
-        fi
+    # THE MIRROR DIRECTORY IS DERIVED FROM THIS ONE CONSTANT AND NOTHING
+    # ELSE. A VERSION file shipped inside an old tarball may name a
+    # package that has since been renamed - a stale linux-agent.tar.gz
+    # pointed at IceWarpServer-14.3.0_RHEL9_x64.tar.gz while the mirror
+    # already held 14.3.0.14 - and taking that value verbatim turned a
+    # perfectly good mirror into a permanent HTTP 404. A local .tar.gz
+    # value is therefore IGNORED here: the operator-maintained remote
+    # manifest is the only authority on which packages exist.
+    local _dir=""
+    _dir="${ICEWARP_PARS_AVAN_URL%/}"
+    if [[ "${_dir}" == *.tar.gz ]]; then
+        _dir="${_dir%/*}"
+    fi
+    _pa_trace "manifest" "${_dir}/VERSION" "-"
+
+    if [[ -z "${_dir}" ]]; then
+        IW_PA_CODE="nover"
+        IW_PA_MSG="VERSION carries no ParsAvan source directory"
+        return 1
     fi
 
-    if [[ "${ICEWARP_PARS_AVAN_URL}" == *.tar.gz ]]; then
-        probe_url "${_pa_pick}" 1
-        IW_PA_CODE="${PROBE_CODE}"
-        _pa_trace "package" "${_pa_pick}" "${PROBE_CODE}"
-        if [[ "${PROBE_CODE}" != "200" && "${PROBE_CODE}" != "206" ]]; then
-            case "${PROBE_CODE}" in
-                401) IW_PA_MSG="package refused the credentials (HTTP 401)" ;;
-                403) IW_PA_MSG="package access forbidden (HTTP 403)" ;;
-                404) IW_PA_MSG="package not found (HTTP 404)" ;;
-                000) IW_PA_MSG="no reply from the mirror (DNS, TLS or timeout)" ;;
-                *)   IW_PA_MSG="unexpected reply ${PROBE_CODE}" ;;
-            esac
-            return 1
-        fi
+    # The manifest is fetched FRESH on every run. Every candidate it lists is
+    # probed, newest first, and the first one that really answers wins - so a
+    # renamed file simply drops out instead of failing the mirror.
+    local _list="" _pick="" _pick_ver=""
+    _list="$(pars_avan_list_packages "${_dir}" 1 2>/dev/null)" || _list=""
+    _pa_trace "listed" "${_dir}" "$(printf '%s' "${_list}" | grep -c .)"
+
+    # NEWEST FIRST: the list is already sorted by the manifest read, so the
+    # first record is the newest build the mirror really serves.
+    if [[ -n "${_list}" ]]; then
+        local _first=""
+        _first="$(printf '%s\n' "${_list}" | head -n 1)"
+        _pick_ver="${_first%%|*}"
+        local _rest="${_first#*|}"
+        _pick="${_rest#*|}"
     else
-        IW_PA_CODE="200"
+        # Nothing the manifest named answered. Try the newest build the
+        # OFFICIAL mirror listed as a last resort, then classify honestly.
+        _pick="$(pars_avan_resolve_package "${_dir}" "${TARGET_VERSION:-}" 2>/dev/null)" || _pick=""
+    fi
+
+    if [[ -z "${_pick}" ]]; then
+        local _mf=""
+        _mf="$(pars_avan_manifest_code)"
+        _pa_trace "resolve" "${_dir}" "no-package"
+        case "${_mf}" in
+            401) IW_PA_CODE="401"
+                 IW_PA_MSG="the manifest rejected the credentials (HTTP 401 on ${_dir}/VERSION)" ;;
+            403) IW_PA_CODE="403"
+                 IW_PA_MSG="the manifest refused the request (HTTP 403 on ${_dir}/VERSION)" ;;
+            000) IW_PA_CODE="000"
+                 IW_PA_MSG="no HTTP reply from ${_dir} (DNS, TLS or timeout)" ;;
+            *)   IW_PA_CODE="404"
+                 IW_PA_MSG="the manifest answered ${_mf} but lists no reachable package" ;;
+        esac
+        blog "pars avan: no reachable package under ${_dir} (manifest=${_mf})"
+        return 1
+    fi
+
+    # The chosen file was already probed by pars_avan_list_packages; verify
+    # once more so a race between listing and selection cannot slip through.
+    probe_url "${_pick}" 1
+    IW_PA_CODE="${PROBE_CODE}"
+    _pa_trace "package" "${_pick}" "${PROBE_CODE}"
+    if [[ "${PROBE_CODE}" != "200" && "${PROBE_CODE}" != "206" ]]; then
+        case "${PROBE_CODE}" in
+            401) IW_PA_MSG="the package refused the credentials (HTTP 401)" ;;
+            403) IW_PA_MSG="the package is forbidden (HTTP 403)" ;;
+            404) IW_PA_MSG="the package vanished between listing and probing (HTTP 404)" ;;
+            000) IW_PA_MSG="no reply from the mirror (DNS, TLS or timeout)" ;;
+            *)   IW_PA_MSG="unexpected reply ${PROBE_CODE}" ;;
+        esac
+        return 1
     fi
 
     IW_PA_OK=1
-    IW_PA_URL="${_pa_pick}"
-    IW_PA_FILE="${_pa_pick##*/}"
+    IW_PA_URL="${_pick}"
+    IW_PA_FILE="${_pick##*/}"
 
-    # Read the real build from inside the archive; the filename may omit it.
+    # The REAL build is read from inside the archive; the filename is never
+    # trusted, and the manifest version is only a fallback.
     local _ver=""
-    _ver="$(get_exact_remote_version "${_pa_pick}" 1)"
-    if [[ -z "${_ver}" ]]; then
-        _ver="${IW_PA_FILE#IceWarpServer-}"
-        if [[ "${_ver}" != "${IW_PA_FILE}" ]]; then
-            _ver="${_ver%_RHEL9_x64.tar.gz}"
-        else
-            _ver="unknown"
-        fi
-    fi
+    _ver="$(get_exact_remote_version "${_pick}" 1)"
+    [[ -n "${_ver}" ]] || _ver="${_pick_ver}"
+    [[ -n "${_ver}" ]] || _ver="unknown"
     IW_PA_VERSION="${_ver}"
-    blog "pars avan: file=${IW_PA_FILE} exact_version=${IW_PA_VERSION}"
+    blog "pars avan: dir=${_dir} file=${IW_PA_FILE} version=${IW_PA_VERSION}"
 
     if (( IW_INSTALLED == 1 )); then
         local _ib="" _pb=""
@@ -2801,7 +2768,6 @@ probe_pars_avan() {
     fi
     return 0
 }
-
 # ------------------------------------------------------------
 # prompt_key <prompt> <allowed-chars> <outvar> [keep]
 # Read ONE keypress from an allowed set, drawn in the output pane.
@@ -3018,7 +2984,10 @@ update_agent() {
                 RENDER_NEEDED=0
                 return 1
             fi
-            url="${ICEWARP_PARS_AVAN_URL}"
+            # The URL the PROBE resolved for this run, never the raw
+            # VERSION constant: that value can name a renamed file, and
+            # downloading it would fail after a successful probe.
+            url="${IW_PA_URL}"
             src="Pars Avan (${IW_PA_VERSION})"
             ;;
         3)
@@ -3892,7 +3861,7 @@ action_check_versions() {
     stty -icanon -echo min 1 time 0 2>/dev/null </dev/tty || true
     printf 'Copy URL for package (1-%d), or press Enter to cancel: ' "${_count}" > /dev/tty
 
-    IFS= read -rsn2 -t 0.8 _input < /dev/tty || true
+    IFS= read -rsn2 -t 1.5 _input < /dev/tty || true
     _input="${_input//[[:space:]]/}"
 
     # Echo what was typed so the operator can see their choice being
@@ -3961,12 +3930,13 @@ action_check_versions() {
     if [[ -n "${_encoded}" ]]; then
         printf '\033]52;c;%s\a' "${_encoded}" 2>/dev/null >/dev/tty || true
     fi
-    # Written next to the agent as well: if OSC 52 does not reach the
-    # clipboard, the exact URL is still on disk and `cat` gets it out.
+    # PuTTY (and many other terminals) do not implement OSC 52 at all, so
+    # for those users the clipboard is NEVER filled. The URL is therefore
+    # written to a file as well, and the pane says exactly how to read it.
     local _urlfile=""
     _urlfile="${AGENT_DIR:-/root/agent}/last_url.txt"
     if mkdir -p "${_urlfile%/*}" 2>/dev/null; then
-        printf '%s' "${_want_url}" > "${_urlfile}" 2>/dev/null || _urlfile=""
+        printf '%s\n' "${_want_url}" > "${_urlfile}" 2>/dev/null || _urlfile=""
     fi
 
     # Instant return: the action ends here, with no extra prompt between the
@@ -3981,7 +3951,8 @@ action_check_versions() {
     add_output_line "[INFO] If the clipboard is empty, copy this URL manually:"
     add_output_line "${_want_url}"
     if [[ -n "${_urlfile}" ]]; then
-        add_output_line "[INFO] The URL is also saved in ${_urlfile}"
+        add_output_line "[INFO] Terminal does not support clipboard. URL saved to ${_urlfile}."
+        add_output_line "[INFO] Run: cat ${_urlfile} to copy it manually."
     fi
     add_output_line "[INFO] Install it with Option 2 -> 3) Enter Custom URL."
     show_pane "URL copied"
