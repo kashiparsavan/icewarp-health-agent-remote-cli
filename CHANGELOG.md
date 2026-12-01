@@ -5,6 +5,29 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **The security bundle password is resolved, not assumed.** `unzip` exited
+  **82** on the CSF install - the code for a missing or wrong password - and
+  the pane blamed "wrong password or corrupt download" when the real cause was
+  that `SEC_BUNDLE_PASS` had never been set: it was read only from
+  `AGENT_BUNDLE_PASS`, though the comment claimed a terminal prompt that did
+  not exist.
+
+  `_bundle_pass_ensure` now resolves the password the same way the download
+  credentials are resolved - environment, then
+  `AGENT_BUNDLE_PASS` in `/root/agent/.sys_profile`, then one silent prompt on
+  `/dev/tty` - and caches it. `_bundle_pass_save` rewrites the profile instead
+  of truncating it, because reusing `_dl_creds_save` would have deleted the
+  ParsAvan credentials that share the file.
+
+  The extractor checks the password **before** unzip runs, so exit 82 can no
+  longer be reached through an unset value, and when unzip still fails, 82 is
+  reported as *"The bundle password is wrong"* rather than as corruption. The
+  cached ZIP is removed on a wrong password so it is not retried unchanged.
+  unzip runs with `-P`, `-o` and `< /dev/null`, so it can never hang on a
+  prompt the TUI cannot display.
+
 ### Changed
 
 - **Option 1 is a static browser now: no prompt, no clipboard, no file.**

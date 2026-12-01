@@ -4080,6 +4080,96 @@ _dl_creds_ensure() {
     fi
     return 0
 }
+# _bundle_pass_save <value> - persist AGENT_BUNDLE_PASS without clobbering
+# the download pair that lives in the same file.
+#
+# _dl_creds_save TRUNCATES the profile and writes only AGENT_DL_USER/PASS, so
+# reusing it here would silently delete the credentials that ParsAvan needs.
+# This rewrites every line except the bundle one, then appends the new value.
+# ---------------------------------------------------------------------------
+_bundle_pass_save() {
+    local _val="$1" _tmp="" _line=""
+    [[ -n "${_val}" ]] || return 1
+    _tmp="${DL_CRED_FILE}.tmp"
+    ( umask 077; : > "${_tmp}" ) 2>/dev/null || return 1
+    if [[ -r "${DL_CRED_FILE}" ]]; then
+        while IFS= read -r _line; do
+            case "${_line}" in
+                AGENT_BUNDLE_PASS=*) continue ;;   # replaced below
+            esac
+            printf '%s\n' "${_line}" >> "${_tmp}"
+        done < "${DL_CRED_FILE}"
+    fi
+    printf "AGENT_BUNDLE_PASS='%s'\n" "${_val}" >> "${_tmp}" 2>/dev/null || {
+        rm -f "${_tmp}" 2>/dev/null
+        return 1
+    }
+    chmod 600 "${_tmp}" 2>/dev/null
+    chown root:root "${_tmp}" 2>/dev/null
+    mv -f "${_tmp}" "${DL_CRED_FILE}" 2>/dev/null || {
+        rm -f "${_tmp}" 2>/dev/null
+        return 1
+    }
+    chmod 600 "${DL_CRED_FILE}" 2>/dev/null
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# _bundle_pass_ensure - populate SEC_BUNDLE_PASS. rc 0 when it is set.
+#
+# The bundle is a password-protected ZIP, and unzip cannot prompt for that
+# password in this TUI: with no password it exits 82, which surfaced as
+# "unzip failed (exit 82)" with no hint that a password was the missing
+# piece. Order: environment, then the cached profile, then one prompt on
+# /dev/tty - never stdin, which under `curl | bash` is the script itself.
+# ---------------------------------------------------------------------------
+_bundle_pass_ensure() {
+    [[ -n "${SEC_BUNDLE_PASS}" ]] && return 0
+
+    # 1) the cached profile
+    if [[ -r "${DL_CRED_FILE}" ]]; then
+        local _line="" _p=""
+        while IFS= read -r _line; do
+            case "${_line}" in
+                AGENT_BUNDLE_PASS=*) _p="${_line#AGENT_BUNDLE_PASS=}" ;;
+            esac
+        done < "${DL_CRED_FILE}"
+        _p="${_p#\'}"; _p="${_p%\'}"
+        if [[ -n "${_p}" ]]; then
+            SEC_BUNDLE_PASS="${_p}"
+            _sec_msg "[OK] Loaded security bundle password from ${DL_CRED_FILE}."
+            return 0
+        fi
+    fi
+
+    # 2) one prompt, on the terminal.
+    # -r alone is not enough: /dev/tty can exist and be readable while no
+    # controlling terminal is attached, and the write then fails with
+    # "No such device or address". Probe the WRITE the prompt will do.
+    if [[ ! -r /dev/tty ]] || ! printf '' 2>/dev/null >/dev/tty; then
+        _sec_msg "[FAIL] Security bundle password is not set and no terminal is available."
+        _sec_msg "[INFO] Add it to ${DL_CRED_FILE} and re-run:"
+        _sec_msg "       AGENT_BUNDLE_PASS='...'"
+        return 1
+    fi
+    _sec_msg "[WARN] Security bundle password is not set."
+    _sec_msg "[INFO] It unlocks ${SEC_BUNDLE_URL##*/} - asked once, then cached."
+    printf 'Security bundle password: ' > /dev/tty
+    IFS= read -rs SEC_BUNDLE_PASS < /dev/tty || SEC_BUNDLE_PASS=""
+    printf '\n' > /dev/tty
+
+    if [[ -z "${SEC_BUNDLE_PASS}" ]]; then
+        _sec_msg "[FAIL] No password entered - the bundle cannot be extracted."
+        return 1
+    fi
+
+    if _bundle_pass_save "${SEC_BUNDLE_PASS}"; then
+        _sec_msg "[OK] Security bundle password cached in ${DL_CRED_FILE} (root only, mode 600)."
+    else
+        _sec_msg "[WARN] Could not write ${DL_CRED_FILE} - password kept for this run only."
+    fi
+    return 0
+}
 # _sec_msg — report through the TUI when it exists, stderr otherwise.
 _sec_msg() {
     if declare -F add_output_line >/dev/null 2>&1; then
@@ -4413,16 +4503,41 @@ fetch_and_extract_security_sources() {
         return 1
     fi
 
+    # THE PASSWORD MUST EXIST BEFORE unzip RUNS. A password-protected ZIP
+    # cannot prompt inside this TUI, and unzip exits 82 without saying why -
+    # which is exactly how this surfaced: "unzip failed (exit 82)" with the
+    # real cause (no password) nowhere on screen.
+    if ! _bundle_pass_ensure; then
+        add_output_line "[FAIL] Security bundle password is not set."
+        add_output_line "[INFO] Add AGENT_BUNDLE_PASS to ${DL_CRED_FILE} and retry:"
+        add_output_line "       AGENT_BUNDLE_PASS='...'"
+        rm -f "${_zip}" 2>/dev/null
+        show_pane "Failed"
+        return 1
+    fi
+
     add_output_line "[INFO] Extracting bundle into ${_dir}"
     show_pane "Extracting bundle..."
 
+    # -P passes the password non-interactively; -o allows overwrite; stdin is
+    # /dev/null so a missing or wrong password can never hang the TUI on a
+    # prompt that has nowhere to display.
     local _out="" _rc=0
-    _out="$(unzip -q -o -P "${SEC_BUNDLE_PASS}" "${_zip}" -d "${_dir}" 2>&1)"
+    _out="$(unzip -q -o -P "${SEC_BUNDLE_PASS}" "${_zip}" -d "${_dir}" < /dev/null 2>&1)"
     _rc=$?
     if (( _rc != 0 )); then
         add_output_line "[FAIL] unzip failed (exit ${_rc})."
         [[ -n "${_out}" ]] && add_output_line "[INFO] ${_out}"
-        add_output_line "[INFO] Wrong password or corrupt download: ${_zip}"
+        # Exit 82 is unzip's "no/invalid password"; say so instead of
+        # blaming a corrupt download.
+        case "${_rc}" in
+            82) add_output_line "[FAIL] The bundle password is wrong."
+                add_output_line "[INFO] Fix AGENT_BUNDLE_PASS in ${DL_CRED_FILE} and retry."
+                # A wrong password is not a corrupt file, but the cached ZIP
+                # must not survive either: it would be retried next run.
+                rm -f "${_zip}" 2>/dev/null ;;
+            *)  add_output_line "[INFO] Wrong password or corrupt download: ${_zip}" ;;
+        esac
         show_pane "Failed"
         return 1
     fi
