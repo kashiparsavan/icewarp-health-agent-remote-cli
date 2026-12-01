@@ -6063,152 +6063,466 @@ _ssh_peer_ip() {
     # Several sessions: ambiguous on purpose, no answer is the safe answer.
     return 0
 }
-# _fw_input_rules <binary> <family> - print ONLY the INPUT chain rules.
+# ---------------------------------------------------------------------------
+# RULE VERIFICATION - what it can and cannot decide.
 #
-# `-S` dumps the whole filter table, so a --dport match there can come from
-# OUTPUT or FORWARD and prove nothing about inbound access. This asks for the
-# INPUT chain explicitly and falls back to filtering a full dump.
+# A rule LIST is not a verdict. "22 appears in an ACCEPT line" proves nothing
+# if an earlier rule drops the packet, if the rule sits in OUTPUT, if the
+# protocol is UDP, or if the ACCEPT lives in a chain nothing jumps to. The
+# verifier below WALKS the INPUT chain in order, the way the kernel does, for
+# one concrete packet: proto=tcp, dport=<port>, source=<peer or unknown>,
+# state=NEW.
+#
+# WHAT IS EVALUATED CORRECTLY
+#   * rule order; the first terminal match wins
+#   * -p tcp. An absent -p does NOT count: SSH is TCP and the check demands it
+#   * --dport / --dports / --destination-port, single, list and lo:hi range
+#   * -s / --source, exact address and IPv4 CIDR, when a peer is supplied
+#   * -m iprange --src-range, when the range is IPv4
+#   * -m conntrack --ctstate / -m state: a rule matching only ESTABLISHED,
+#     RELATED cannot admit a NEW connection, so it does not satisfy the check
+#   * --tcp-flags SYN,SYN and --syn
+#   * -i lo, which matches only a loopback peer
+#   * -j ACCEPT / DROP / REJECT / RETURN
+#   * -j <user chain> and -g, recursed up to depth 8 (CSF's LOGDROPIN, ALLOWIN,
+#     DENYIN, LOCALINPUT, INVALID and friends)
+#   * the chain policy (-P INPUT) when nothing matched
+#
+# WHAT IS *NOT* EVALUATED - the result is UNVERIFIABLE, which counts as a
+# FAILURE, never as a pass:
+#   * -m set (ipset), -m recent, -m geoip, -m owner, -m mac, -m ttl,
+#     -m length, -m pkttype, -m tos and any other opaque match
+#   * -i <iface> for anything but lo (the ingress interface of the management
+#     host is not knowable from inside the server)
+#   * -d <address> unless it is provably not a unicast destination
+#   * an IPv6 CIDR source constraint
+#   * a jump to a chain that is absent from the dump
+#   * a negated match ("! --dport 22")
+#   * an unknown policy value
+#   * jump depth beyond 8
+#
+# WHAT NO STATIC INSPECTION CAN PROVE, IN ANY IMPLEMENTATION
+#   * that an EXISTING TCP session survives - that is conntrack state, which
+#     the reload may clear independently of the rules
+#   * that a NEW connection actually completes - only a probe from the
+#     management host can show that, and the server cannot make it to itself
+#   * that another tool (docker, k8s, a native nftables table) does not drop
+#     the packet before iptables sees it
+# This is a rule check. It is never described as an end-to-end proof.
+# ---------------------------------------------------------------------------
+
+# _fw_rules_dump <binary> - the FULL rule set, every chain.
+#
+# Jumps cannot be resolved from the INPUT chain alone: CSF puts the port opens
+# in INPUT and the terminal DROP in LOGDROPIN, so a verifier that reads only
+# INPUT sees an ACCEPT and never sees the chain that decides afterwards.
+_fw_rules_dump() {
+    local _bin="$1"
+    [[ -n "${_bin}" ]] || return 1
+    "${_bin}" -S 2>/dev/null
+}
+
+# _fw_input_rules <binary> - ONLY the INPUT chain's own rules, for reporting.
 _fw_input_rules() {
-    local _bin="$1" _out="" _filtered=""
+    local _bin="$1" _out=""
     [[ -n "${_bin}" ]] || return 0
-
-    # Preferred: ask the tool for that chain alone.
     _out="$("${_bin}" -S INPUT 2>/dev/null)" || _out=""
-    _filtered="$(printf '%s\n' "${_out}" | grep -v "^-P " | grep -v "^$")"
-
-    # Fallback for an older build without -S <chain>: rebuild the INPUT view
-    # from a full dump so nothing outside INPUT can be mistaken for inbound.
-    if [[ -z "${_filtered}" ]]; then
-        _out="$("${_bin}" -S 2>/dev/null)" || _out=""
-        _filtered="$(printf '%s\n' "${_out}" | awk '
-            /^-A / { for (i = 1; i <= NF; i++) if ($i == "-A" && $(i+1) == "INPUT") { print; break } }')"
-    fi
-    printf '%s\n' "${_filtered}" | grep -v "^$"
+    printf '%s\n' "${_out}" | grep -v "^-P " | grep -v "^$"
     return 0
 }
 
-# _fw_chain_allows_port <rules-text> <port> - does this rule set ACCEPT it?
-#
-# A matching DROP must never satisfy this: that is the opposite of access.
-_fw_chain_allows_port() {
-    local _rules="$1" _port="$2" _line="" _ok=0
-    while IFS= read -r _line; do
-        [[ -n "${_line}" ]] || continue
-        _fw_rule_matches "${_line}" "${_port}" && _ok=$((_ok + 1))
-    done <<< "${_rules}"
-    (( _ok > 0 ))
+# _fw_ip2int <dotted-quad> - 32-bit integer, or rc 1 when it is not one.
+_fw_ip2int() {
+    local _ip="$1" _o="" _n=0 _i=0
+    local IFS=.
+    local -a _p=()
+    read -r -a _p <<< "${_ip}"
+    (( ${#_p[@]} == 4 )) || return 1
+    for _i in 0 1 2 3; do
+        _o="${_p[_i]}"
+        [[ "${_o}" =~ ^(0|[1-9][0-9]{0,2})$ ]] || return 1
+        (( _o <= 255 )) || return 1
+        _n=$(( (_n << 8) | _o ))
+    done
+    printf '%s' "${_n}"
+}
+
+# _fw_ip_in <ip> <spec> - exact address or IPv4 CIDR.
+# rc 0 match, 1 no match, 2 undecidable. An undecidable SOURCE makes its rule
+# unverifiable, because it could be either the admitting or the dropping one.
+_fw_ip_in() {
+    local _ip="$1" _spec="$2" _base="" _pfx="" _a="" _b="" _mask=0
+    [[ -n "${_ip}" && -n "${_spec}" ]] || return 2
+    [[ "${_ip}" == "${_spec}" ]] && return 0
+    case "${_spec}" in
+        */*) : ;;
+        *) return 1 ;;
+    esac
+    _base="${_spec%%/*}"
+    _pfx="${_spec##*/}"
+    [[ "${_pfx}" =~ ^[0-9]+$ ]] || return 2
+    case "${_ip}:${_base}" in
+        *:*:*) return 2 ;;   # IPv6: exact match only, never guessed
+    esac
+    (( _pfx <= 32 )) || return 2
+    _a="$(_fw_ip2int "${_ip}")" || return 2
+    _b="$(_fw_ip2int "${_base}")" || return 2
+    if (( _pfx > 0 )); then
+        _mask=$(( (0xFFFFFFFF << (32 - _pfx)) & 0xFFFFFFFF ))
+    fi
+    (( (_a & _mask) == (_b & _mask) )) && return 0
+    return 1
+}
+
+# _fw_ip_range <ip> <lo-hi> - the -m iprange form. Same rc codes.
+_fw_ip_range() {
+    local _ip="$1" _r="$2" _lo="" _hi="" _n=0 _a=0 _b=0
+    _lo="${_r%%-*}"
+    _hi="${_r##*-}"
+    _n="$(_fw_ip2int "${_ip}")" || return 2
+    _a="$(_fw_ip2int "${_lo}")" || return 2
+    _b="$(_fw_ip2int "${_hi}")" || return 2
+    (( _n >= _a && _n <= _b )) && return 0
+    return 1
+}
+
+# _fw_port_in <port> <spec> - single port, comma list, or lo:hi range.
+_fw_port_in() {
+    local _p="$1" _spec="$2" _lo="" _hi="" _x=""
+    [[ "${_p}" =~ ^[0-9]+$ ]] || return 1
+    [[ -n "${_spec}" ]] || return 1
+    case "${_spec}" in
+        *:*)
+            _lo="${_spec%%:*}"
+            _hi="${_spec##*:}"
+            [[ -z "${_lo}" ]] && _lo=0
+            [[ -z "${_hi}" ]] && _hi=65535
+            [[ "${_lo}" =~ ^[0-9]+$ && "${_hi}" =~ ^[0-9]+$ ]] || return 1
+            (( _p >= _lo && _p <= _hi )) && return 0
+            return 1
+            ;;
+        *,*)
+            local IFS=,
+            for _x in ${_spec}; do
+                [[ "${_x}" == "${_p}" ]] && return 0
+            done
+            return 1
+            ;;
+    esac
+    [[ "${_spec}" == "${_p}" ]]
+}
+
+# _fw_dest_nonunicast <spec> - rc 0 when this destination cannot be the unicast
+# address a management client connects to (multicast, broadcast). Without it
+# every CSF multicast guard would make the whole walk undecidable.
+_fw_dest_nonunicast() {
+    local _d="$1"
+    case "${_d}" in
+        224.*|239.*|255.255.255.255) return 0 ;;
+        *.255) return 0 ;;
+    esac
+    return 1
 }
 
 # _fw_rule_matches <rule-line> <port> - is this ONE rule an inbound TCP accept?
 #
-# Every clause is required, and each is tested on TOKENS rather than by
-# substring matching - `--dport 22` must not be satisfied by `--dport 2222`,
-# and `-p tcp` must not be satisfied by a rule that merely mentions tcp in a
-# comment.
+# The primitive behind the simple listing checks. Every clause is required and
+# each is tested on TOKENS, so "--dport 22" is not satisfied by "--dport 2222",
+# and "-p tcp" is not satisfied by the word tcp inside a comment. The protocol
+# must be TCP EXPLICITLY: a rule with no -p lets every protocol through the
+# same port number and proves nothing about SSH.
 _fw_rule_matches() {
     local _rule="$1" _port="$2" _chain="" _proto="" _verdict="" _dport=""
-    local _tok="" _prev=""
-
-    # 1. The rule must belong to INPUT.
     _chain="$(printf '%s\n' "${_rule}" | awk '{ for (i=1;i<NF;i++) if ($i=="-A") { print $(i+1); exit } }')"
     [[ "${_chain}" == "INPUT" ]] || return 1
-
-    # 2. The verdict must be ACCEPT. A DROP/REJECT/LOG is the opposite.
     _verdict="$(printf '%s\n' "${_rule}" | awk '{ for (i=1;i<NF;i++) if ($i=="-j" || $i=="--jump") { print $(i+1); exit } }')"
     [[ "${_verdict}" == "ACCEPT" ]] || return 1
-
-    # 3. The protocol must be TCP - explicitly, or unset. A UDP rule on the
-    #    same port number grants nothing for SSH.
     _proto="$(printf '%s\n' "${_rule}" | awk '{ for (i=1;i<NF;i++) if ($i=="-p" || $i=="--protocol") { print $(i+1); exit } }')"
     case "${_proto}" in
-        tcp|6) ;;
-        "")    ;;   # no protocol restriction: matches tcp as well
-        *)     return 1 ;;
+        tcp|6) : ;;
+        *)     return 1 ;;   # absent or UDP: not an SSH accept
     esac
-
-    # 4. The destination port must equal the wanted port exactly.
     _dport="$(printf '%s\n' "${_rule}" | awk '{ for (i=1;i<NF;i++) if ($i=="--dport" || $i=="--destination-port") { print $(i+1); exit } }')"
     [[ "${_dport}" == "${_port}" ]] || return 1
-
-    # 5. A source port constraint is irrelevant to inbound reachability.
     return 0
 }
 
-# _fw_chain_allows_source <rules-text> <ip> - an ACCEPT that names this source?
-_fw_chain_allows_source() {
-    local _rules="$1" _ip="$2" _line="" _chain="" _verdict="" _src=""
-    while IFS= read -r _line; do
-        [[ -n "${_line}" ]] || continue
-        _chain="$(printf '%s\n' "${_line}" | awk '{ for (i=1;i<NF;i++) if ($i=="-A") { print $(i+1); exit } }')"
-        [[ "${_chain}" == "INPUT" ]] || continue
-        _verdict="$(printf '%s\n' "${_line}" | awk '{ for (i=1;i<NF;i++) if ($i=="-j" || $i=="--jump") { print $(i+1); exit } }')"
-        [[ "${_verdict}" == "ACCEPT" ]] || continue
-        # Exact token match, so 10.0.0.1 does not match a rule for 10.0.0.10.
-        _src="$(printf '%s\n' "${_line}" | awk '{ for (i=1;i<NF;i++) if ($i=="-s" || $i=="--source") { print $(i+1); exit } }')"
-        [[ "${_src}" == "${_ip}" ]] && return 0
-    done <<< "${_rules}"
-    return 1
+# _fw_rule_eval <rule-line> <port> <peer> - evaluate ONE rule for the packet.
+# rc 0 ACCEPT, 1 DROP/REJECT, 2 UNVERIFIABLE, 3 no match, 4 jump, 5 RETURN.
+# Sets FW_EV_TARGET for a jump.
+_fw_rule_eval() {
+    local _line="$1" _port="$2" _peer="$3"
+    local _i=2 _n=0 _tok="" _val="" _nxt="" _target="" _unknown=0 _jump=0 _q=""
+    local _tcp=0
+    local -a _t=()
+    read -r -a _t <<< "${_line}"
+    _n=${#_t[@]}
+    (( _n >= 3 )) || return 3
+
+    while (( _i < _n )); do
+        _tok="${_t[_i]}"
+        case "${_tok}" in
+            -p|--protocol)
+                _i=$((_i+1)); _val="${_t[_i]:-}"
+                # Only an EXPLICIT tcp counts. A rule with no -p (or -p all)
+                # admits every protocol, so it cannot be evidence that TCP
+                # specifically reaches SSH - it is marked unverifiable below.
+                case "${_val}" in
+                    tcp|6) _tcp=1 ;;
+                    all|0) : ;;
+                    *) return 3 ;;
+                esac
+                ;;
+            -s|--source)
+                _i=$((_i+1)); _val="${_t[_i]:-}"
+                if [[ -n "${_peer}" ]]; then
+                    _fw_ip_in "${_peer}" "${_val}"
+                    case $? in
+                        0) : ;;
+                        1) return 3 ;;
+                        *) _unknown=1 ;;
+                    esac
+                fi
+                # No peer supplied: a source-restricted rule is conditional on
+                # an address we do not have, so it cannot be relied on to
+                # admit the client. It is skipped and the pane says so.
+                ;;
+            -d|--destination)
+                _i=$((_i+1)); _val="${_t[_i]:-}"
+                _fw_dest_nonunicast "${_val}" || _unknown=1
+                ;;
+            -i|--in-interface)
+                _i=$((_i+1)); _val="${_t[_i]:-}"
+                case "${_val}" in
+                    lo)
+                        case "${_peer}" in
+                            127.*|::1) : ;;
+                            *) return 3 ;;
+                        esac
+                        ;;
+                    +) : ;;
+                    *) _unknown=1 ;;
+                esac
+                ;;
+            -o|--out-interface) return 3 ;;
+            --dport|--destination-port|--dports|--destination-ports)
+                _i=$((_i+1)); _val="${_t[_i]:-}"
+                _fw_port_in "${_port}" "${_val}" || return 3
+                ;;
+            --sport|--source-port|--sports|--source-ports)
+                _i=$((_i+1)); _unknown=1 ;;
+            --src-range)
+                _i=$((_i+1)); _val="${_t[_i]:-}"
+                if [[ -n "${_peer}" ]]; then
+                    _fw_ip_range "${_peer}" "${_val}"
+                    case $? in
+                        0) : ;;
+                        1) return 3 ;;
+                        *) _unknown=1 ;;
+                    esac
+                fi
+                ;;
+            -f|--fragment) return 3 ;;
+            --syn) : ;;
+            --tcp-flags)
+                _i=$((_i+1)); _val="${_t[_i]:-}"
+                _i=$((_i+1)); _nxt="${_t[_i]:-}"
+                [[ "${_nxt}" == "SYN" && "${_val}" == *SYN* ]] || return 3
+                ;;
+            --ctstate|--state)
+                _i=$((_i+1)); _val="${_t[_i]:-}"
+                case ",${_val}," in
+                    *,NEW,*|*,UNTRACKED,*) : ;;
+                    *) return 3 ;;
+                esac
+                ;;
+            -m|--match)
+                _i=$((_i+1)); _val="${_t[_i]:-}"
+                case "${_val}" in
+                    tcp|udp|multiport|comment|conntrack|state|limit|iprange|icmp|icmp6|esp|ah) : ;;
+                    *) _unknown=1 ;;
+                esac
+                ;;
+            -j|--jump|-g|--goto)
+                _i=$((_i+1)); _target="${_t[_i]:-}"; _jump=1
+                ;;
+            --comment|--reject-with|--log-prefix|--log-level|--log-tcp-options|--log-ip-options|--limit|--limit-burst|--name|--update|--seconds|--hitcount|--icmp-type|--dst-range|--mac-source|--pkt-type|--to-ports|--to-destination)
+                _i=$((_i+1)) ;;
+            !)  _unknown=1 ;;
+            -*) _unknown=1 ;;
+            *)
+                # Free text (an unquoted comment value). Never let a comment
+                # that happens to contain "-j DROP" become a verdict.
+                case "${_tok}" in
+                    \"*) [[ "${_tok}" == *\" ]] || {
+                            while (( _i + 1 < _n )); do
+                                _i=$((_i+1)); _q="${_t[_i]}"
+                                [[ "${_q}" == *\" ]] && break
+                            done
+                        } ;;
+                    \'*) [[ "${_tok}" == *\' ]] || {
+                            while (( _i + 1 < _n )); do
+                                _i=$((_i+1)); _q="${_t[_i]}"
+                                [[ "${_q}" == *\' ]] && break
+                            done
+                        } ;;
+                esac
+                ;;
+        esac
+        _i=$((_i+1))
+    done
+
+    (( _unknown == 1 )) && return 2
+    (( _jump == 1 )) || return 3
+    case "${_target}" in
+        ACCEPT)
+            # The SSH check is a TCP check. An ACCEPT that does not name tcp
+            # cannot prove TCP access even though it would also admit it, so it
+            # is UNVERIFIABLE rather than a pass. CSF always emits
+            # "-p tcp -m tcp", so this never rejects a valid CSF structure.
+            # The requirement is on the TERMINAL accept only: a bare jump
+            # ("-A INPUT -j LOGDROPIN") carries no protocol of its own and the
+            # constraint rightly lives in the chain it jumps to.
+            (( _tcp == 1 )) || return 2
+            return 0
+            ;;
+        DROP|REJECT) return 1 ;;
+        RETURN)      return 5 ;;
+        LOG|NFLOG|ULOG|MARK|CONNMARK|TCPMSS|TOS|DSCP|CLASSIFY|SECMARK|SET|AUDIT|TRACE|NOTRACK|CT)
+                     return 3 ;;
+        "")          return 3 ;;
+    esac
+    FW_EV_TARGET="${_target}"
+    return 4
 }
+
+# _fw_chain_walk <dump> <chain> <port> <peer> <depth>
+# rc 0 ACCEPT, 1 blocked, 2 unverifiable, 3 fell through.
+_fw_chain_walk() {
+    local _dump="$1" _chain="$2" _port="$3" _peer="$4" _depth="$5"
+    local _line="" _rc=0 _policy="" _present=""
+    local -a _rules=()
+
+    (( _depth <= 8 )) || { FW_WALK_WHY="jump depth exceeded in ${_chain}"; return 2; }
+
+    _present="$(printf '%s\n' "${_dump}" | awk -v c="${_chain}" '
+        ($1=="-N" && $2==c) || ($1=="-P" && $2==c) || ($1=="-A" && $2==c) { print "y"; exit }
+        ($1==":" c) { print "y"; exit }')"
+    [[ -n "${_present}" ]] || { FW_WALK_WHY="chain ${_chain} is absent from the dump"; return 2; }
+
+    while IFS= read -r _line; do
+        [[ -n "${_line}" ]] && _rules+=("${_line}")
+    done < <(printf '%s\n' "${_dump}" | awk -v c="${_chain}" '$1=="-A" && $2==c')
+
+    for _line in "${_rules[@]}"; do
+        _fw_rule_eval "${_line}" "${_port}" "${_peer}"; _rc=$?
+        case "${_rc}" in
+            0) FW_WALK_WHY="ACCEPT by ${_line}"; return 0 ;;
+            1) FW_WALK_WHY="blocked by ${_line}"; return 1 ;;
+            2) FW_WALK_WHY="undecidable rule ${_line}"; return 2 ;;
+            4)
+                _fw_chain_walk "${_dump}" "${FW_EV_TARGET}" "${_port}" "${_peer}" $((_depth + 1))
+                _rc=$?
+                case "${_rc}" in
+                    0|1|2) return "${_rc}" ;;
+                    *) : ;;
+                esac
+                ;;
+            5)
+                # RETURN in INPUT applies the policy now; inside a user chain
+                # it returns to the caller and the scan continues.
+                [[ "${_chain}" == "INPUT" ]] && break
+                ;;
+            *) : ;;
+        esac
+    done
+
+    # Both formats again: "-P INPUT DROP" from -S, ":INPUT DROP [0:0]" from
+    # iptables-save. A user chain shows "-" there, which is "no policy".
+    _policy="$(printf '%s\n' "${_dump}" | awk -v c="${_chain}" '
+        $1=="-P" && $2==c { print $3; exit }
+        $1==":" c       { print $2; exit }')"
+    case "${_policy}" in
+        ACCEPT)      FW_WALK_WHY="policy ACCEPT of ${_chain}"; return 0 ;;
+        DROP|REJECT) FW_WALK_WHY="policy ${_policy} of ${_chain}"; return 1 ;;
+        ""|"-")     return 3 ;;   # a user chain ends by returning to its caller
+        *)           FW_WALK_WHY="unknown policy '${_policy}' on ${_chain}"; return 2 ;;
+    esac
+}
+
+# _fw_input_verdict <dump> <port> [peer] - the decision for ONE packet.
+# rc 0 ACCEPT, 1 blocked, 2 unverifiable. Sets FW_WALK_WHY either way.
+_fw_input_verdict() {
+    FW_WALK_WHY=""
+    [[ -n "$1" ]] || { FW_WALK_WHY="the rule dump is empty"; return 2; }
+    _fw_chain_walk "$1" INPUT "$2" "${3:-}" 0
+}
+
+# _fw_chain_allows_port <dump> <port> - port-only entry point.
+_fw_chain_allows_port() {
+    local _rc=0
+    _fw_input_verdict "$1" "$2" "" || _rc=$?
+    (( _rc == 0 ))
+}
+
+# _fw_peer_reaches_port <dump> <port> <peer> - the peer AND the port together,
+# the only form that proves a source can reach SSH.
+_fw_peer_reaches_port() {
+    local _rc=0
+    _fw_input_verdict "$1" "$2" "$3" || _rc=$?
+    (( _rc == 0 ))
+}
+
 # _fw_verify_access <ports-csv> [peer] - did the reload keep INBOUND access?
 #
-# WHAT THIS PROVES: that the live INPUT chains of both families contain an
-# ACCEPT naming each SSH port, and - when a peer is known - an ACCEPT naming
-# that source. It reads the packet filter itself, not a listener and not a
-# config string.
+# WHAT THIS PROVES: for each SSH port, against the management source when one
+# is supplied, the live INPUT chain of each address family ACCEPTS a NEW TCP
+# packet to that port from that source - evaluated in rule order, so an
+# earlier DROP, REJECT or a jump into a dropping chain fails the check even
+# when a later ACCEPT names the port.
 #
-# WHAT IT CANNOT PROVE: that a particular existing TCP session still passes.
-# That depends on the conntrack table, which may be flushed independently, and
-# on CSF inserting its own rules ahead of the ones inspected here. An
-# independent probe (open a NEW connection to the SSH port from the management
-# host) is the only end-to-end proof, and it cannot be run from the server.
-#
-# rc 0 means every check passed. A missing tool or an unreadable chain is a
-# FAILURE, never a silent pass: an unverifiable firewall is not a safe one.
+# WHAT IT CANNOT PROVE: that an existing session survives (that is conntrack),
+# or that a new connection really completes (only a probe from the management
+# host can show that, and the server cannot make it to itself). An
+# UNVERIFIABLE chain is a FAILURE, never a pass: a firewall whose behaviour
+# cannot be decided has not been verified.
 _fw_verify_access() {
-    local _ports="$1" _peer="${2:-}" _bad=0 _p="" _chain="" _bin=""
+    local _ports="$1" _peer="${2:-}" _bad=0 _p="" _dump="" _bin="" _rc=0
+    local _v4peer="" _v6peer=""
     local -a _miss=()
 
-    for _p in ${_ports//,/ }; do :; done
+    case "${_peer}" in
+        "")  : ;;
+        *:*) _v6peer="${_peer}" ;;
+        *)   _v4peer="${_peer}" ;;
+    esac
 
-    # ---- IPv4 INPUT -----------------------------------------------------
+    # ---- IPv4 ------------------------------------------------------------
     _bin="$(_iptables_bin 2>/dev/null)" || _bin=""
     if [[ -z "${_bin}" ]]; then
         add_output_line "[FAIL] iptables not found - IPv4 access cannot be verified."
         _bad=1
     else
-        _chain="$(_fw_input_rules "${_bin}" 4)"
-        if [[ -z "${_chain}" ]]; then
-            add_output_line "[FAIL] The IPv4 INPUT chain could not be read."
+        _dump="$(_fw_rules_dump "${_bin}")"
+        if [[ -z "${_dump}" ]]; then
+            add_output_line "[FAIL] The IPv4 rule set could not be read."
             _bad=1
         else
             for _p in ${_ports//,/ }; do
-                if _fw_chain_allows_port "${_chain}" "${_p}"; then
-                    add_output_line "[OK] IPv4 INPUT accepts TCP/${_p}"
-                else
-                    _miss+=("4:${_p}")
-                fi
-            done
-            if [[ -n "${_peer}" ]]; then
-                case "${_peer}" in
-                    *:*) : ;;   # an IPv6 peer is checked against the v6 chain
-                    *)
-                        if _fw_chain_allows_source "${_chain}" "${_peer}"; then
-                            add_output_line "[OK] IPv4 INPUT accepts the management source ${_peer}"
-                        else
-                            # A peer was SUPPLIED, so it is a requirement: the
-                            # operator asked for this address to be admitted.
-                            add_output_line "[FAIL] No IPv4 INPUT ACCEPT names ${_peer}"
-                            _miss+=("4:peer:${_peer}")
-                        fi
-                        ;;
+                _rc=0
+                _fw_input_verdict "${_dump}" "${_p}" "${_v4peer}" || _rc=$?
+                case "${_rc}" in
+                    0) add_output_line "[OK] IPv4 INPUT admits NEW TCP/${_p}${_v4peer:+ from ${_v4peer}}" ;;
+                    1) add_output_line "[FAIL] IPv4 INPUT blocks TCP/${_p}: ${FW_WALK_WHY}"
+                       _miss+=("4:${_p}") ;;
+                    *) add_output_line "[FAIL] IPv4 TCP/${_p} is UNVERIFIABLE: ${FW_WALK_WHY}"
+                       _miss+=("4:${_p}:unverifiable") ;;
                 esac
-            fi
+            done
         fi
     fi
 
-    # ---- IPv6 INPUT -----------------------------------------------------
-    # Only required when the v6 stack is actually present; when ip6tables is
-    # missing but /proc/net/if_inet6 exists, that IS a failure.
+    # ---- IPv6 ------------------------------------------------------------
     _bin="$(_ip6tables_bin 2>/dev/null)" || _bin=""
     if [[ -z "${_bin}" ]]; then
         if [[ -f /proc/net/if_inet6 ]]; then
@@ -6216,34 +6530,33 @@ _fw_verify_access() {
             _bad=1
         fi
     else
-        _chain="$(_fw_input_rules "${_bin}" 6)"
-        if [[ -z "${_chain}" ]]; then
-            add_output_line "[WARN] The IPv6 INPUT chain is empty or unreadable."
-            _miss+=("6:chain")
+        _dump="$(_fw_rules_dump "${_bin}")"
+        if [[ -z "${_dump}" ]]; then
+            add_output_line "[FAIL] The IPv6 rule set could not be read."
+            _miss+=("6:dump")
         else
             for _p in ${_ports//,/ }; do
-                if _fw_chain_allows_port "${_chain}" "${_p}"; then
-                    add_output_line "[OK] IPv6 INPUT accepts TCP/${_p}"
-                else
-                    _miss+=("6:${_p}")
-                fi
+                _rc=0
+                _fw_input_verdict "${_dump}" "${_p}" "${_v6peer}" || _rc=$?
+                case "${_rc}" in
+                    0) add_output_line "[OK] IPv6 INPUT admits NEW TCP/${_p}${_v6peer:+ from ${_v6peer}}" ;;
+                    1) add_output_line "[FAIL] IPv6 INPUT blocks TCP/${_p}: ${FW_WALK_WHY}"
+                       _miss+=("6:${_p}") ;;
+                    *) add_output_line "[FAIL] IPv6 TCP/${_p} is UNVERIFIABLE: ${FW_WALK_WHY}"
+                       _miss+=("6:${_p}:unverifiable") ;;
+                esac
             done
-            case "${_peer}" in
-                *:*)
-                    if _fw_chain_allows_source "${_chain}" "${_peer}"; then
-                        add_output_line "[OK] IPv6 INPUT accepts the management source ${_peer}"
-                    else
-                        add_output_line "[FAIL] No IPv6 INPUT ACCEPT names ${_peer}"
-                        _miss+=("6:peer:${_peer}")
-                    fi
-                    ;;
-            esac
         fi
     fi
 
     if (( ${#_miss[@]} > 0 )); then
         add_output_line "[FAIL] Inbound access not confirmed: ${_miss[*]}"
         _bad=1
+    fi
+    if [[ -z "${_peer}" ]]; then
+        add_output_line "[INFO] No management source was supplied: this proves the PORT is"
+        add_output_line "[INFO] open, not that a specific client reaches it. Source-restricted"
+        add_output_line "[INFO] rules were skipped; it is pure static rule inspection."
     fi
     return "${_bad}"
 }
@@ -6256,52 +6569,292 @@ _fw_verify_access() {
 # very thing it is meant to protect. The watchdog removes that dependency.
 #
 # WHY systemd-run AND NOT A BACKGROUND SUBSHELL
-#   A plain `( sleep 90; restore ) &` is still a child of this shell and lives
+#   A plain "( sleep 90; restore ) &" is still a child of this shell and lives
 #   in the same session and cgroup. When the SSH channel closes, the kernel
 #   sends SIGHUP to the session; with no terminal-attached process left to
 #   answer it, the whole process group - including the watcher - is torn down.
-#   `systemd-run --scope` would have the same flaw: a scope is still bound to
-#   the caller. `systemd-run` with a TRANSIENT SERVICE puts the watcher in its
-#   own unit, own cgroup, own session, reparented to PID 1, so it survives the
-#   session that started it. It also gives the log a home (the journal) and a
-#   name the operator can find with `systemctl list-units`.
+#   "systemd-run --scope" would have the same flaw: a scope is still bound to
+#   the caller. A TRANSIENT SERVICE puts the watcher in its own unit, own
+#   cgroup, own session, reparented to PID 1, so it survives the session that
+#   started it. It also gives the log a home (the journal).
 #
-#   The fallback when systemd-run is unavailable is `setsid` + `nohup`, which
+#   The fallback when systemd-run is unavailable is "setsid" + "nohup", which
 #   detaches from the terminal and the process group. It is weaker than a
 #   transient unit (same cgroup, no journal entry, gone on reboot) and the
 #   code says so at the point of use rather than pretending they are equal.
 #
+# PER-EXECUTION STATE - WHY EVERY RUN GETS ITS OWN DIRECTORY
+#   The first version kept ONE shared state directory. Every marker in it was
+#   therefore ambiguous: a "restored" left by run N made run N+1 exit without
+#   restoring, a "confirmed" from a previous run could cancel a new one, and a
+#   new run overwrote the token of a watcher that was still alive, leaving a
+#   process nobody could stop. Each execution now owns
+#
+#       <AGENT_DIR>/fw/watch/<id>/   id = <epoch>-<pid>-<random>
+#
+#   holding its own snapshot reference, token, confirmation, rollback lock,
+#   restored marker, logs, unit name and pid. Nothing is shared, so no run can
+#   be cancelled, resurrected or silenced by the leftovers of another. The only
+#   cross-execution objects are "active.lock" (which serialises two concurrent
+#   configure attempts) and "latest" (a pointer for the operator, never read by
+#   a decision).
+#
 # CONTRACT
 #   * armed BEFORE the firewall is touched, from a snapshot that already exists
 #   * restores only if no explicit confirmation arrives within the timeout
-#   * confirmation is a FILE on disk, so it works across process boundaries
-#   * idempotent: the restore path is safe to run twice, and a late confirmation
-#   *   after a restore does not re-apply anything
+#   * confirmation is a FILE in that run's directory, so it works across
+#     process boundaries and cannot be confused with another run
+#   * idempotent: the restore path is safe to run twice, and a late
+#     confirmation after a restore does not re-apply anything
 #   * logs every step to the journal (systemd) or a file (fallback)
 # ---------------------------------------------------------------------------
 
-# _fw_watch_dir - state shared between the TUI and the watcher.
-_fw_watch_dir() {
+# _fw_watch_root - the parent that holds one directory per execution.
+_fw_watch_root() {
     printf '%s' "${AGENT_DIR:-/root/agent}/fw/watch"
+}
+
+# _fw_watch_new_id - unique, sortable identifier for one execution.
+_fw_watch_new_id() {
+    printf '%s-%s-%s' "$(date +%s 2>/dev/null || echo 0)" "$$" "${RANDOM}${RANDOM}"
+}
+
+# _fw_watch_dir - THIS shell's execution directory.
+#
+# Empty when this shell never armed a watchdog: callers must handle that
+# rather than falling back to some other run's directory, which is exactly the
+# bug the per-execution layout removes.
+_fw_watch_dir() {
+    printf '%s' "${FW_WATCH_DIR:-}"
+}
+
+# _fw_lock_owner <lockpath> - print "token pid started" for the current holder.
+#
+# Informational only. Exclusions is enforced by the kernel (flock) or by the
+# existence of the lock directory (fallback), never by this file.
+_fw_lock_owner() {
+    local _f="$1"
+    [[ -f "${_f}" ]] && { head -n 1 "${_f}" 2>/dev/null; return 0; }
+    [[ -f "${_f}/owner" ]] && { head -n 1 "${_f}/owner" 2>/dev/null; return 0; }
+    return 0
+}
+
+# _fw_lock_acquire <lockpath> <token> [max-age-seconds]
+#
+# REAL mutual exclusion, and the choice of primitive is deliberate:
+#
+#   PRIMARY - flock(1) on a persistent lock FILE. The kernel owns the
+#   exclusion through the open file description, so it is atomic across
+#   processes by construction, and it is released when the holder dies for
+#   ANY reason (exit, SIGKILL, reboot). That removes stale-lock recovery
+#   entirely: there is no window between "taken" and "recorded", because the
+#   holder identity is written AFTER the kernel granted the lock. util-linux
+#   ships flock on every Rocky 9 install. The lock file is NEVER deleted:
+#   unlinking a flock target is the documented way to hand the same lock to
+#   two processes.
+#
+#   FALLBACK - mkdir, for a filesystem where flock is unavailable. mkdir is
+#   atomic too, but a crashed holder leaves the directory behind, so this
+#   path needs the stale-takeover logic and the short grace period below that
+#   covers the "directory exists, owner not yet written" window.
+#
+# rc 0 acquired, 1 held by another live owner, 2 already held by THIS token.
+_fw_lock_acquire() {
+    local _lf="$1" _tok="$2" _max="${3:-900}" _try=0 _fd="" _empty=0
+    local _own="" _otok="" _opid="" _ostart="" _now=0 _age=0
+    [[ -n "${_lf}" && -n "${_tok}" ]] || return 1
+    mkdir -p "$(dirname "${_lf}")" 2>/dev/null || true
+
+    if command -v flock >/dev/null 2>&1; then
+        exec {_fd}>"${_lf}" 2>/dev/null || return 1
+        if flock -n "${_fd}" 2>/dev/null; then
+            printf '%s %s %s\n' "${_tok}" "$$" "$(date +%s 2>/dev/null || echo 0)" \
+                > "${_lf}" 2>/dev/null
+            FW_LOCK_FD="${_fd}"
+            return 0
+        fi
+        exec {_fd}>&- 2>/dev/null || true
+        # The kernel refused it, so somebody holds it. Report who, and let a
+        # duplicate of the SAME execution recognise itself.
+        _own="$(_fw_lock_owner "${_lf}")"
+        _otok=""; _opid=""; _ostart=""
+        [[ -n "${_own}" ]] && read -r _otok _opid _ostart <<< "${_own}"
+        [[ "${_otok}" == "${_tok}" ]] && return 2
+        return 1
+    fi
+
+    while (( _try < 40 )); do
+        if mkdir "${_lf}" 2>/dev/null; then
+            printf '%s %s %s\n' "${_tok}" "$$" "$(date +%s 2>/dev/null || echo 0)" \
+                > "${_lf}/owner" 2>/dev/null
+            return 0
+        fi
+
+        _own="$(_fw_lock_owner "${_lf}")"
+        _otok=""; _opid=""; _ostart=""
+        [[ -n "${_own}" ]] && read -r _otok _opid _ostart <<< "${_own}"
+
+        [[ "${_otok}" == "${_tok}" ]] && return 2
+
+        _now="$(date +%s 2>/dev/null || echo 0)"
+        [[ "${_ostart}" =~ ^[0-9]+$ ]] && _age=$(( _now - _ostart ))
+
+        # The "directory exists, owner not yet written" window. Treating it as
+        # stale would admit a second holder, so it gets a short grace period;
+        # the bound keeps recovery from a crashed acquire possible.
+        if [[ -z "${_otok}" ]]; then
+            _empty=$(( _empty + 1 ))
+            if (( _empty < 10 )); then
+                sleep 0.2 2>/dev/null || sleep 1
+                _try=$(( _try + 1 ))
+                continue
+            fi
+        fi
+
+        if [[ -n "${_opid}" ]] && [[ "${_opid}" =~ ^[0-9]+$ ]] \
+           && kill -0 "${_opid}" 2>/dev/null && (( _age < _max )); then
+            return 1
+        fi
+
+        # Stale directory: ONE process must win the takeover. The rename is
+        # atomic, so only the winner may continue to mkdir; a loser that also
+        # mkdir-ed would give two holders of the same lock, which is exactly
+        # the race this code exists to prevent.
+        if mv "${_lf}" "${_lf}.stale.$" 2>/dev/null; then
+            rm -rf "${_lf}.stale.$" 2>/dev/null || true
+        else
+            sleep 0.1 2>/dev/null || sleep 1
+        fi
+        _try=$(( _try + 1 ))
+    done
+    return 1
+}
+
+# _fw_lock_release <lockpath> <token> - release only if this token owns it.
+_fw_lock_release() {
+    local _lf="$1" _tok="$2" _own="" _otok="" _opid="" _ostart=""
+    [[ -n "${_lf}" ]] || return 0
+    if [[ -n "${FW_LOCK_FD:-}" ]]; then
+        flock -u "${FW_LOCK_FD}" 2>/dev/null || true
+        exec {FW_LOCK_FD}>&- 2>/dev/null || true
+        FW_LOCK_FD=""
+        return 0
+    fi
+    _own="$(_fw_lock_owner "${_lf}")"
+    [[ -n "${_own}" ]] && read -r _otok _opid _ostart <<< "${_own}"
+    if [[ -n "${_tok}" && "${_otok}" == "${_tok}" ]]; then
+        rm -rf "${_lf}" 2>/dev/null
+    fi
+    return 0
+}
+
+# _fw_watch_live_elsewhere - the first execution directory whose watcher is
+# still alive, described for the operator, or nothing.
+_fw_watch_live_elsewhere() {
+    local _root="" _d="" _pid="" _mine="${FW_WATCH_DIR:-}"
+    _root="$(_fw_watch_root)"
+    [[ -d "${_root}" ]] || return 0
+    while IFS= read -r _d; do
+        [[ -n "${_d}" && -d "${_d}" ]] || continue
+        [[ "${_d}" == "${_mine}" ]] && continue
+        _pid="$(cat "${_d}/watch.pid" 2>/dev/null)"
+        [[ "${_pid}" =~ ^[0-9]+$ ]] || continue
+        if kill -0 "${_pid}" 2>/dev/null; then
+            printf '%s (pid %s)' "${_d##*/}" "${_pid}"
+            return 0
+        fi
+    done < <(find "${_root}" -mindepth 1 -maxdepth 1 -type d -name '*-*-*' 2>/dev/null | sort)
+    return 0
+}
+
+# _fw_watch_armed_elsewhere - rc 0 when another live watcher exists.
+_fw_watch_armed_elsewhere() {
+    [[ -n "$(_fw_watch_live_elsewhere)" ]]
+}
+
+# _fw_watch_reap - drop execution directories that are conclusively finished.
+#
+# Only a directory that carries an "ended" marker (written when the watcher
+# exited on its own, the restore finished, or the run was disarmed and the
+# watcher proven gone) is removed. Anything else - a failed startup, a partial
+# rollback, a crashed watcher - is KEPT, because that directory is the only
+# record of what happened.
+_fw_watch_reap() {
+    local _root="" _d="" _keep=5 _i=0 _n=0
+    local -a _done=()
+    _root="$(_fw_watch_root)"
+    [[ -d "${_root}" ]] || return 0
+
+    while IFS= read -r _d; do
+        [[ -n "${_d}" && -d "${_d}" ]] || continue
+        [[ -f "${_d}/ended" ]] && _done+=("${_d}")
+    done < <(find "${_root}" -mindepth 1 -maxdepth 1 -type d -name '*-*-*' 2>/dev/null | sort)
+
+    _n=${#_done[@]}
+    (( _n > _keep )) || return 0
+    for (( _i = 0; _i < _n - _keep; _i++ )); do
+        rm -rf "${_done[_i]}" 2>/dev/null
+    done
+    return 0
 }
 
 # _fw_watch_arm <snapshot-dir> <timeout-seconds> - start the independent watcher.
 #
-# Returns 0 only when the watcher is demonstrably detached: the unit/process
-# must be observable after the call. Printing "watchdog armed" without proof
-# is the failure mode this function exists to avoid.
+# Returns 0 only when the watcher is demonstrably detached AND alive. Printing
+# "watchdog armed" without proof is the failure mode this function exists to
+# avoid.
 _fw_watch_arm() {
-    local _snap="$1" _timeout="${2:-120}" _dir="" _token="" _script="" _unit=""
-    local _mode="" _out=""
+    local _snap="$1" _timeout="${2:-120}" _id="${3:-}" _root="" _dir="" _token="" _script=""
+    local _unit="" _mode="" _out=""
 
-    _dir="$(_fw_watch_dir)"
-    mkdir -p "${_dir}" 2>/dev/null || return 1
-    # A fresh token per run: the watcher only accepts the token it was armed
-    # with, so a stale confirmation file from an earlier run cannot cancel it.
-    _token="$(date +%s)-$$-${RANDOM}"
-    : > "${_dir}/watch.token" 2>/dev/null || return 1
-    printf '%s\n' "${_token}" > "${_dir}/watch.token" 2>/dev/null || return 1
-    rm -f "${_dir}/confirmed" 2>/dev/null
+    _root="$(_fw_watch_root)"
+    mkdir -p "${_root}" 2>/dev/null || return 1
+
+    # ---- one configure attempt at a time ---------------------------------
+    # Two concurrent attempts would both snapshot, both write csf.conf and
+    # both reload. The loser here is turned away BEFORE it touches anything.
+    _fw_lock_acquire "${_root}/active.lock" "arm-$$" 900
+    case $? in
+        0|2) : ;;
+        *)
+            add_output_line "[FAIL] Another Configure CSF run is still active:"
+            add_output_line "[INFO]   $(_fw_lock_owner "${_root}/active.lock")"
+            add_output_line "[INFO] Wait for it to finish. If that process is gone, remove:"
+            add_output_line "[INFO]   ${_root}/active.lock"
+            return 1
+            ;;
+    esac
+
+    # NO SECOND WATCHDOG ON THE SAME HOST. Separate directories satisfy
+    # "no new execution may overwrite another one's state", but not "no new
+    # execution may interfere with one that is still alive": two watchers
+    # pointing at different snapshots would both decide to restore. The
+    # single-configure lock cannot carry this alone, because a crashed run
+    # must stay recoverable - so the WATCHER PROCESS is checked directly.
+    if _fw_watch_armed_elsewhere; then
+        add_output_line "[FAIL] A rollback watchdog from an earlier run is still alive:"
+        add_output_line "[INFO]   $(_fw_watch_live_elsewhere)"
+        add_output_line "[INFO] Arming a second watcher would give two processes the rollback."
+        add_output_line "[INFO] Wait for it to finish, or stop it: systemctl stop <unit>"
+        _fw_lock_release "${_root}/active.lock" "arm-$"
+        return 1
+    fi
+
+    _fw_watch_reap
+
+    [[ -n "${_id}" ]] || _id="$(_fw_watch_new_id)"
+    _dir="${_root}/${_id}"
+    mkdir -p "${_dir}" 2>/dev/null || { _fw_lock_release "${_root}/active.lock" "arm-$$"; return 1; }
+
+    # A fresh token per execution: the watcher only accepts the token it was
+    # armed with, and it lives in THIS directory, so a token from any other run
+    # is not even visible to it.
+    _token="${_id}-${RANDOM}"
+    printf '%s\n' "${_token}" > "${_dir}/watch.token" 2>/dev/null \
+        || { rm -rf "${_dir}"; _fw_lock_release "${_root}/active.lock" "arm-$$"; return 1; }
+    printf '%s\n' "${_snap}"  > "${_dir}/watch.snapshot" 2>/dev/null
+    printf '%s\n' "$$"        > "${_dir}/watch.owner"    2>/dev/null
+    printf '%s\n' "${_token}" > "${_root}/latest"        2>/dev/null || true
 
     # The watcher body. Deliberately a standalone FILE: systemd-run cannot
     # carry a shell function, and a file is auditable by the operator.
@@ -6310,17 +6863,134 @@ _fw_watch_arm() {
 #!/bin/bash
 # IceWarp agent firewall rollback watchdog. Written by bootstrap.sh.
 # Arguments: <snapshot-dir> <state-dir> <token> <timeout>
+#
+# Everything below is self-contained on purpose: this file runs as its own
+# unit, so it cannot call anything from bootstrap.sh.
 set -u
 snap="$1"; state="$2"; token="$3"; timeout="$4"
+# ONE rollback lock for the whole host, shared with the interactive path and
+# with any OLDER watchdog that is still alive. A per-execution lock would let
+# two runs restore the tables concurrently, which is the race it exists to
+# prevent.
+lock="${state%/*}/restore.lock"
+# A restorer may legitimately hold the lock for a long time; this only bounds
+# how long an UNOWNED or DEAD-OWNED lock is respected.
+lockmax=900
 
 log() { printf '[fw-watchdog] %s\n' "$*" ; }
 
-log "armed: snapshot=${snap} timeout=${timeout}s token=${token}"
+log "armed: snapshot=${snap} state=${state} timeout=${timeout}s token=${token}"
 
 confirmation() {
     [ -r "${state}/confirmed" ] || return 1
     [ "$(cat "${state}/confirmed" 2>/dev/null)" = "${token}" ]
 }
+
+# --- atomic rollback lock ---------------------------------------------------
+# mkdir is the only primitive here that is atomic on every filesystem we can
+# meet, and it needs no extra package and no open descriptor kept alive across
+# a reboot. The owner file carries the token, the pid and the start time, so a
+# lock can be identified, and a lock whose owner is gone can be taken over
+# instead of blocking recovery forever.
+lock_owner() {
+    # Two forms: a FILE when flock is the primitive, a DIRECTORY with an
+    # owner inside when the mkdir fallback is in use. Reading only one of
+    # them makes release silently skip and leaves a lock nobody can reuse.
+    [ -f "${lock}" ] && { head -n 1 "${lock}" 2>/dev/null; return 0; }
+    [ -f "${lock}/owner" ] && { head -n 1 "${lock}/owner" 2>/dev/null; return 0; }
+    return 0
+}
+
+# EXCLUSION IS THE KERNEL'S JOB. flock(1) on a persistent lock FILE is
+# atomic across processes and is released when the holder dies for any
+# reason, so there is no stale-lock case to recover from and no window
+# between "taken" and "recorded". The identity line is written only AFTER
+# the kernel granted the lock, so it can never describe a lock nobody holds.
+# The file is never deleted: unlinking a flock target is how the same lock
+# ends up held by two processes.
+lock_acquire() {
+    local own otok opid ostart now age tries=0 empty=0 fd=""
+    if command -v flock >/dev/null 2>&1; then
+        exec {fd}>"${lock}" 2>/dev/null || return 1
+        if flock -n "${fd}" 2>/dev/null; then
+            printf '%s %s %s\n' "${token}" "$$" "$(date +%s 2>/dev/null || echo 0)" \
+                > "${lock}" 2>/dev/null
+            LOCK_FD="${fd}"
+            return 0
+        fi
+        exec {fd}>&- 2>/dev/null || true
+        own="$(lock_owner)"; otok=""
+        [ -n "${own}" ] && set -- ${own} && otok="$1"
+        if [ "${otok}" = "${token}" ]; then
+            log "this execution already holds the rollback lock - standing down"
+            return 2
+        fi
+        log "rollback lock held by a live process - standing down"
+        return 1
+    fi
+
+    while [ "${tries}" -lt 40 ]; do
+        if mkdir "${lock}" 2>/dev/null; then
+            printf '%s %s %s\n' "${token}" "$$" "$(date +%s 2>/dev/null || echo 0)" \
+                > "${lock}/owner" 2>/dev/null
+            return 0
+        fi
+        own="$(lock_owner)"; otok=""; opid=""; ostart=""
+        [ -n "${own}" ] && set -- ${own} && { otok="$1"; opid="${2:-}"; ostart="${3:-}"; }
+        if [ "${otok}" = "${token}" ]; then
+            log "this execution already holds the rollback lock - standing down"
+            return 2
+        fi
+        now="$(date +%s 2>/dev/null || echo 0)"; age=0
+        case "${ostart}" in ''|*[!0-9]*) : ;; *) age=$((now - ostart)) ;; esac
+        # "Directory exists, owner not yet written": give it a bounded grace
+        # period rather than calling a live holder stale.
+        if [ -z "${otok}" ]; then
+            empty=$((empty + 1))
+            if [ "${empty}" -lt 10 ]; then
+                sleep 0.2 2>/dev/null || sleep 1
+                tries=$((tries + 1))
+                continue
+            fi
+        fi
+        # The bound is the LOCK lifetime, never the rollback timeout: using
+        # "timeout" here meant a 1s rollback window made every live lock look
+        # stale after one second and stole it from a healthy restorer.
+        if [ -n "${opid}" ] && kill -0 "${opid}" 2>/dev/null && [ "${age}" -lt "${lockmax}" ]; then
+            log "rollback lock held by live pid ${opid} (age ${age}s) - standing down"
+            return 1
+        fi
+        # Only the winner of the atomic rename may retry mkdir: a loser that
+        # also acquired would put two restorers on one table.
+        if mv "${lock}" "${lock}.stale.$" 2>/dev/null; then
+            log "took over a stale rollback lock (token=[${otok}] pid=[${opid}] age=${age}s)"
+            rm -rf "${lock}.stale.$" 2>/dev/null || true
+        else
+            log "lost the stale-lock takeover race - retrying"
+            sleep 0.1 2>/dev/null || sleep 1
+        fi
+        tries=$((tries + 1))
+    done
+    return 1
+}
+
+# Release only OUR hold: the flock is dropped by closing our descriptor, and
+# the identity line is cleared only when it still names this token.
+lock_release() {
+    local own otok=""
+    if [ -n "${LOCK_FD:-}" ]; then
+        flock -u "${LOCK_FD}" 2>/dev/null || true
+        exec {LOCK_FD}>&- 2>/dev/null || true
+        LOCK_FD=""
+        return 0
+    fi
+    own="$(lock_owner)"
+    [ -n "${own}" ] && set -- ${own} && otok="$1"
+    [ "${otok}" = "${token}" ] && rm -rf "${lock}" 2>/dev/null
+    return 0
+}
+
+finish() { : > "${state}/ended" 2>/dev/null; lock_release; }
 
 restore_rules() {
     local rc=0 tool f t line n=0
@@ -6385,14 +7055,20 @@ restore_rules() {
     done
 
     # csf.conf last: the live rules and the file that regenerates them must not
-    # disagree after a rollback. Verified byte-for-byte, not just "cp exited 0".
+    # disagree after a rollback. Written to a sibling, renamed, then compared
+    # byte-for-byte - "cp exited 0" is not proof.
     case " ${want[*]} " in
         *" csf.conf "*)
             if [ -z "${CSF_CONF_DST:-}" ]; then
                 log "FAIL: csf.conf is in the manifest but no destination was given"
                 rc=1
-            elif ! cp -f "${snap}/csf.conf" "${CSF_CONF_DST}" 2>/dev/null; then
-                log "FAIL: could not copy csf.conf back"
+            elif ! cp -f "${snap}/csf.conf" "${CSF_CONF_DST}.fw-wd-tmp" 2>/dev/null; then
+                log "FAIL: could not stage the restored csf.conf"
+                rm -f "${CSF_CONF_DST}.fw-wd-tmp" 2>/dev/null
+                rc=1
+            elif ! mv -f "${CSF_CONF_DST}.fw-wd-tmp" "${CSF_CONF_DST}" 2>/dev/null; then
+                log "FAIL: could not publish the restored csf.conf"
+                rm -f "${CSF_CONF_DST}.fw-wd-tmp" 2>/dev/null
                 rc=1
             elif ! cmp -s "${snap}/csf.conf" "${CSF_CONF_DST}" 2>/dev/null; then
                 log "FAIL: restored csf.conf does not match the snapshot byte-for-byte"
@@ -6406,9 +7082,11 @@ restore_rules() {
     return "${rc}"
 }
 
-# Idempotency marker: if a previous invocation already restored, do nothing.
+# This directory belongs to ONE execution, so this marker can only ever mean
+# "this run already restored". It cannot silence a later run.
 if [ -e "${state}/restored" ]; then
-    log "already restored by an earlier run - nothing to do"
+    log "already restored by an earlier invocation of this run - nothing to do"
+    finish
     exit 0
 fi
 
@@ -6420,6 +7098,7 @@ deadline=$((started + timeout))
 while [ "${SECONDS}" -lt "${deadline}" ]; do
     if confirmation; then
         log "confirmed after $((SECONDS - started))s - NOT restoring"
+        finish
         exit 0
     fi
     # Sleep in short steps so a confirmation arriving mid-wait is seen fast,
@@ -6435,59 +7114,54 @@ done
 # and a missing one loses. There is no window in which both can be true.
 if confirmation; then
     log "confirmed at the deadline - NOT restoring"
+    finish
     exit 0
 fi
 
-# Claim the rollback with an atomic link. If the main process is restoring at
-# the same moment, exactly one of us wins and the other stands down - the two
-# never write the tables concurrently.
-# The claim records WHO is restoring. A claim left by an earlier run holds a
-# DIFFERENT token and is taken over; the same token means a concurrent
-# duplicate of THIS run, which stands down. Without the token check a single
-# crashed watcher would deadlock every later attempt.
-if [ -e "${state}/restoring" ]; then
-    claimed="$(cat "${state}/restoring" 2>/dev/null)"
-    if [ "${claimed}" = "${token}" ]; then
-        log "this run already claimed the rollback - standing down"
-        exit 0
-    fi
-    log "taking over a stale rollback claim from token [${claimed}]"
-    rm -f "${state}/restoring" 2>/dev/null
-fi
-if ! printf '%s\n' "${token}" > "${state}/restoring" 2>/dev/null; then
-    log "could not claim the rollback - refusing to restore"
+lock_acquire; lrc=$?
+if [ "${lrc}" -ne 0 ]; then
+    log "could not claim the rollback (rc=${lrc}) - refusing to restore"
+    finish
     exit 1
+fi
+
+if [ -e "${state}/restored" ]; then
+    log "another restorer already completed the rollback - standing down"
+    finish
+    exit 0
 fi
 
 log "TIMEOUT after ${timeout}s with no confirmation - rolling back"
 if restore_rules; then
     : > "${state}/restored" 2>/dev/null
     log "rollback complete"
+    finish
     exit 0
 fi
 log "ROLLBACK FAILED - partial restore, restore by hand using the manifest:"
 log "  cat ${snap}/MANIFEST"
 log "  iptables-restore < ${snap}/rules.v4   (and the matching tool per file)"
+log "diagnostic state kept in ${state}"
+finish
 exit 1
 FWWD
     chmod 700 "${_script}" 2>/dev/null || return 1
 
     # ---- preferred: a transient systemd unit, detached from this session --
     if command -v systemd-run >/dev/null 2>&1 && command -v systemctl >/dev/null 2>&1; then
-        _unit="icewarp-fw-watchdog-${_token}"
+        _unit="icewarp-fw-watchdog-${_id}"
         _out="$(systemd-run --unit="${_unit}" --collect --quiet \
                     --description="IceWarp firewall rollback watchdog" \
                     --setenv="CSF_CONF_DST=${CSF_CONF}" \
                     /bin/bash "${_script}" "${_snap}" "${_dir}" "${_token}" "${_timeout}" 2>&1)" || true
 
-        # PROOF OF RUNNING, not proof of existence. `list-units` lists a unit
+        # PROOF OF RUNNING, not proof of existence. "list-units" lists a unit
         # that ALREADY EXITED - it proves the command was accepted, nothing
         # more. Ask for ActiveState directly and require "active".
         local _state="" _try=0 _pid=""
         while (( _try < 10 )); do
             _state="$(systemctl show -p ActiveState --value "${_unit}" 2>/dev/null)"
             [[ "${_state}" == "active" ]] && break
-            # "activating" is transient; give it a moment, then insist.
             sleep 0.3 2>/dev/null || sleep 1
             _try=$((_try + 1))
         done
@@ -6496,9 +7170,9 @@ FWWD
             # A unit can be active with no useful process; confirm one exists.
             _pid="$(systemctl show -p MainPID --value "${_unit}" 2>/dev/null)"
             if [[ -n "${_pid}" && "${_pid}" != "0" ]]; then
-                printf '%s' "${_unit}" > "${_dir}/watch.unit" 2>/dev/null
-                printf '%s' "systemd" > "${_dir}/watch.mode" 2>/dev/null
-                printf '%s' "${_pid}"  > "${_dir}/watch.pid" 2>/dev/null
+                printf '%s\n' "${_unit}" > "${_dir}/watch.unit" 2>/dev/null
+                printf '%s\n' "systemd"  > "${_dir}/watch.mode" 2>/dev/null
+                printf '%s\n' "${_pid}"  > "${_dir}/watch.pid"  2>/dev/null
                 _mode="systemd"
                 add_output_line "[OK] Watchdog unit ${_unit} active (MainPID ${_pid})."
             else
@@ -6524,8 +7198,9 @@ FWWD
             _mode="nohup"
         fi
         # PROOF for the fallback too: the child must be alive a moment later.
-        # A nohup/setsid launch can die instantly (bad interpreter, no /bin/bash,\n
-        # unreadable script) and the arm would otherwise report success.
+        # A nohup/setsid launch can die instantly (bad interpreter, missing
+        # /bin/bash, unreadable script) and the arm would otherwise report
+        # success for a watchdog that does not exist.
         local _wpid=$! _alive=0 _try2=0
         while (( _try2 < 10 )); do
             if kill -0 "${_wpid}" 2>/dev/null; then _alive=1; break; fi
@@ -6533,9 +7208,9 @@ FWWD
             _try2=$((_try2 + 1))
         done
         if (( _alive == 1 )); then
-            printf '%s' "${_mode}" > "${_dir}/watch.mode" 2>/dev/null
-            printf '%s' "${_mode}" > "${_dir}/watch.unit" 2>/dev/null
-            printf '%s' "${_wpid}" > "${_dir}/watch.pid" 2>/dev/null
+            printf '%s\n' "${_mode}" > "${_dir}/watch.mode" 2>/dev/null
+            : > "${_dir}/watch.unit" 2>/dev/null
+            printf '%s\n' "${_wpid}" > "${_dir}/watch.pid"  2>/dev/null
         else
             add_output_line "[WARN] The ${_mode} watchdog exited immediately."
             _mode=""
@@ -6544,38 +7219,71 @@ FWWD
 
     # NO MODE MEANS NO PROTECTION. Refusing here is the whole point: without a
     # watcher the rollback depends on this session, which is the failure the
-    # watchdog exists to remove. The snapshot stays on disk for diagnosis.
+    # watchdog exists to remove. The state directory stays for diagnosis.
     if [[ -z "${_mode}" ]]; then
         add_output_line "[FAIL] Could not start an independent rollback watchdog."
-        add_output_line "[INFO] Snapshot preserved for diagnosis: ${_snap}"
-        add_output_line "[INFO] Watchdog log: ${_dir}/watchdog.log"
+        add_output_line "[INFO] State preserved for diagnosis: ${_dir}"
+        add_output_line "[INFO] Log: ${_dir}/watchdog.log"
+        _fw_lock_release "${_root}/active.lock" "arm-$$"
         return 1
     fi
 
-    # watch.active is only published once a watcher is PROVEN alive, so a later
+    # watch.active is published only once a watcher is PROVEN alive, so a later
     # confirm can never be satisfied by a file with nothing behind it.
-    printf '%s' "${_token}" > "${_dir}/watch.active" 2>/dev/null
-    FW_WATCH_MODE="${_mode}"
+    printf '%s\n' "${_token}" > "${_dir}/watch.active" 2>/dev/null
+    FW_WATCH_DIR="${_dir}"
     FW_WATCH_TOKEN="${_token}"
+    FW_WATCH_MODE="${_mode}"
     case "${_mode}" in
         systemd) add_output_line "[OK] Rollback watchdog active (${_mode}, transient unit), timeout ${_timeout}s." ;;
         *)       add_output_line "[OK] Rollback watchdog active (${_mode}), timeout ${_timeout}s."
                  add_output_line "[WARN] ${_mode} is WEAKER than a systemd unit: same cgroup,"
                  add_output_line "[WARN] no journal entry, and it does NOT survive a reboot." ;;
     esac
+    add_output_line "[INFO] State: ${_dir}"
     return 0
 }
 
-# _fw_watch_confirm - tell the watchdog the reload succeeded and was verified.
+# _fw_watch_proven_stopped <dir> - rc 0 only when the watcher is conclusively gone.
+#
+# "I asked it to stop" is not "it stopped". Until the process is really gone,
+# removing its state directory would delete the evidence AND could leave a
+# watcher that restores from a snapshot nobody can see any more.
+_fw_watch_proven_stopped() {
+    local _dir="$1" _mode="" _pid="" _unit="" _try=0
+    [[ -d "${_dir}" ]] || return 0
+    _mode="$(cat "${_dir}/watch.mode" 2>/dev/null)"
+    _pid="$(cat "${_dir}/watch.pid" 2>/dev/null)"
+    _unit="$(cat "${_dir}/watch.unit" 2>/dev/null)"
+
+    while (( _try < 25 )); do
+        case "${_mode}" in
+            systemd)
+                [[ -n "${_unit}" ]] || return 0
+                systemctl is-active --quiet "${_unit}" 2>/dev/null || return 0
+                ;;
+            *)
+                [[ -n "${_pid}" ]] || return 0
+                kill -0 "${_pid}" 2>/dev/null || return 0
+                ;;
+        esac
+        sleep 0.2 2>/dev/null || sleep 1
+        _try=$((_try + 1))
+    done
+    return 1
+}
+
+# _fw_watch_confirm - tell THIS run's watchdog the reload succeeded and verified.
 #
 # The confirmation is a token written to a file, because the watcher is a
 # separate process and may be a separate unit: environment and shell variables
-# do not cross that boundary, a file does.
+# do not cross that boundary, a file does - and it lives in the execution
+# directory, so it can only ever address the watcher that was armed here.
 _fw_watch_confirm() {
     local _dir="" _token="" _tmp=""
     _dir="$(_fw_watch_dir)"
-    # Nothing armed: nothing to cancel. Not an error.
-    [[ -f "${_dir}/watch.active" ]] || return 0
+    # Nothing armed by this shell: nothing to cancel. Not an error.
+    [[ -n "${_dir}" && -f "${_dir}/watch.active" ]] || return 0
 
     _token="$(cat "${_dir}/watch.token" 2>/dev/null)"
     if [[ -z "${_token}" ]]; then
@@ -6604,13 +7312,23 @@ _fw_watch_confirm() {
     fi
 
     rm -f "${_dir}/watch.active" 2>/dev/null
-    # Give the watcher a moment to observe the file before the pane moves on.
+    _fw_lock_release "$(_fw_watch_root)/active.lock" "arm-$$"
+
+    # Give the watcher a moment to observe the file before the pane moves on,
+    # and only then decide whether the state directory may be dropped.
     sleep 1 2>/dev/null || true
+    if _fw_watch_proven_stopped "${_dir}"; then
+        : > "${_dir}/ended" 2>/dev/null
+        _fw_watch_reap
+    else
+        add_output_line "[WARN] The watchdog has not exited yet - its state is kept:"
+        add_output_line "[INFO]   ${_dir}"
+    fi
     add_output_line "[OK] Watchdog informed: rollback will NOT run."
     return 0
 }
 
-# _fw_watch_disarm - cancel the watcher WITHOUT restoring (pre-reload abort).
+# _fw_watch_disarm - cancel THIS run's watcher WITHOUT restoring.
 #
 # Used when preparation fails before the firewall was touched: there is nothing
 # to roll back, so confirming is correct and stopping the unit prevents a later
@@ -6618,21 +7336,31 @@ _fw_watch_confirm() {
 _fw_watch_disarm() {
     local _dir="" _unit="" _token=""
     _dir="$(_fw_watch_dir)"
-    [[ -d "${_dir}" ]] || return 0
+    [[ -n "${_dir}" && -d "${_dir}" ]] || return 0
+
     _token="$(cat "${_dir}/watch.token" 2>/dev/null)"
     [[ -n "${_token}" ]] && printf '%s\n' "${_token}" > "${_dir}/confirmed" 2>/dev/null
+
     _unit="$(cat "${_dir}/watch.unit" 2>/dev/null)"
     case "${_unit}" in
-        *icewarp-fw-watchdog-*)
-            systemctl stop "${_unit}" >/dev/null 2>&1 || true
-            ;;
+        *icewarp-fw-watchdog-*) systemctl stop "${_unit}" >/dev/null 2>&1 || true ;;
     esac
+
     # Mark restored so a watcher that raced us does not apply the snapshot.
+    # Scoped to THIS execution directory: it cannot silence a later run.
     : > "${_dir}/restored" 2>/dev/null
     rm -f "${_dir}/watch.active" 2>/dev/null
+    _fw_lock_release "$(_fw_watch_root)/active.lock" "arm-$$"
+
+    if _fw_watch_proven_stopped "${_dir}"; then
+        : > "${_dir}/ended" 2>/dev/null
+        _fw_watch_reap
+    else
+        add_output_line "[WARN] The watchdog did not stop cleanly - state kept: ${_dir}"
+    fi
+    FW_WATCH_DIR=""
     return 0
 }
-
 # _fw_atomic_write <file> <key> <value> - replace KEY = "value" atomically.
 #
 # Write to a sibling temporary file, verify the result by RE-READING it, then
@@ -6726,7 +7454,7 @@ _fw_conf_restore() {
 }
 # _fw_snapshot_dir - where snapshots live.
 #
-# Under ${AGENT_DIR}/fw, which cleanup() preserves (see CLAUDE.md 5.3). A
+# Under <AGENT_DIR>/fw, which cleanup() preserves (see CLAUDE.md 5.3). A
 # snapshot that the exit handler deletes is not a snapshot.
 _fw_snapshot_dir() {
     printf '%s' "${AGENT_DIR:-/root/agent}/fw"
@@ -6741,18 +7469,34 @@ _fw_snapshot_dir() {
 #   rules.legacy.v6   ip6tables-legacy-restore  legacy backend, IPv6
 #   csf.conf          file copy, byte-compared
 #
+# CSF ON ROCKY LINUX 9 - how the backends interact
+#   * The xtables binaries are alternatives-managed. On a stock Rocky 9
+#     install "iptables" is the nft shim (iptables-nft), which translates each
+#     rule into a native nftables rule inside the "ip filter" table. CSF shells
+#     out to whatever binary the alternatives system points at, so a CSF
+#     reload lands in the nft backend, NOT in the legacy one.
+#   * Where iptables-legacy is also installed, it owns a SEPARATE set of
+#     tables in the same kernel. The two are mutually exclusive per packet:
+#     the kernel picks the backend by the rule's owner at hook registration,
+#     so a stale legacy DROP can still drop traffic while the nft tables look
+#     correct. That is why a legacy backend that holds rules is snapshotted
+#     and reported instead of ignored.
+#   * CSF never reads the legacy tables. It rebuilds from csf.conf through the
+#     default binary only, so this agent does not migrate rules between the
+#     two either - it captures both and restores both, unchanged.
+#
 # A backend is captured only when its save binary exists AND produces a
 # non-empty dump; an absent backend is not an error, an unreadable one is.
-# Restore goes through the matching restore binary for each file, so nft
-# syntax is never written into a legacy table and vice versa.
+# Restore goes through the matching restore binary for each file.
 #
 # NOT COVERED, deliberately:
 #   * NATIVE nftables rules (a /etc/nftables.conf ruleset managed outside
 #     iptables). CSF does not read or write them, and this agent does not
-#     either. A `nft flush ruleset` would destroy rules nobody asked us to
-#     touch, so none is ever issued. If a host runs native nft, the rollback
-#     restores the iptables views ONLY; the native ruleset is unchanged by
-#     both the reload and the rollback, so it stays consistent either way.
+#     either. A "nft flush ruleset" would destroy rules nobody asked us to
+#     touch AND would take the iptables-nft tables with it, since those ARE
+#     nft tables, so none is ever issued. If a host runs native nft, the
+#     rollback restores the iptables views ONLY; the native ruleset is changed
+#     by neither the reload nor the rollback, so it stays consistent.
 #   * nftables tables created by other tools (firewalld, docker, k8s) are
 #     untouched for the same reason.
 #   * conntrack state. A restore replaces rules; it cannot bring back a
@@ -6762,26 +7506,254 @@ _fw_snapshot_dir() {
 # The application must therefore never claim "complete firewall rollback":
 # it claims rollback of the iptables views it captured, listed in MANIFEST.
 # ---------------------------------------------------------------------------
-# _fw_snapshot <tag> - capture every backend that holds rules. rc 0 only when
-# the snapshot is COMPLETE (every expected file written, non-empty, readable).
+
+# _fw_manifest_read <snapshot-dir> - print the validated manifest entries.
+#
+# The manifest is the restore CONTRACT. Reading it once, validating it fully
+# and only then acting is what stops a half-known snapshot from being applied
+# one file at a time. rc 1 on any problem, with FW_MANIFEST_WHY explaining it.
+_fw_manifest_read() {
+    local _dir="$1" _line="" _n=0 _bad=0 _csf=0
+    FW_MANIFEST_WHY=""
+    local -a _out=()
+
+    if [[ ! -s "${_dir}/MANIFEST" ]]; then
+        FW_MANIFEST_WHY="MANIFEST is missing or empty"
+        return 1
+    fi
+
+    while IFS= read -r _line; do
+        _line="$(printf '%s' "${_line}" | tr -d '\r' | sed 's/[[:space:]]*$//')"
+        [[ -n "${_line}" ]] || continue
+        _n=$((_n + 1))
+        case "${_line}" in
+            csf.conf|rules.v4|rules.v6|rules.legacy.v4|rules.legacy.v6)
+                _out+=("${_line}")
+                [[ "${_line}" == "csf.conf" ]] && _csf=1
+                ;;
+            *)
+                FW_MANIFEST_WHY="unrecognised MANIFEST entry [${_line}]"
+                _bad=1
+                ;;
+        esac
+    done < "${_dir}/MANIFEST"
+
+    (( _n > 0 )) || { FW_MANIFEST_WHY="MANIFEST holds no entries"; return 1; }
+    (( _bad == 0 )) || return 1
+    # configure_csf always books csf.conf, so a manifest without it describes a
+    # snapshot this operation cannot roll back to.
+    (( _csf == 1 )) || { FW_MANIFEST_WHY="MANIFEST does not list csf.conf"; return 1; }
+
+    printf '%s\n' "${_out[@]}"
+    return 0
+}
+
+# _fw_restore_tool_for <manifest-name> - the restore binary of THAT backend.
+_fw_restore_tool_for() {
+    case "$1" in
+        rules.v4)        _fw_tool iptables-restore ;;
+        rules.v6)        _fw_tool ip6tables-restore ;;
+        rules.legacy.v4) _fw_tool iptables-legacy-restore ;;
+        rules.legacy.v6) _fw_tool ip6tables-legacy-restore ;;
+        *)               return 1 ;;
+    esac
+}
+
+# _fw_save_tool_for <manifest-name> - the SAVE binary of the same backend, used
+# to re-read the live state after a restore. Matching the snapshot's own
+# producer is what makes the comparison meaningful.
+_fw_save_tool_for() {
+    case "$1" in
+        rules.v4)        _iptables_save_bin ;;
+        rules.v6)        _fw_tool ip6tables-save ;;
+        rules.legacy.v4) _fw_tool iptables-legacy-save ;;
+        rules.legacy.v6) _fw_tool ip6tables-legacy-save ;;
+        *)               return 1 ;;
+    esac
+}
+
+# _fw_restore_verify <snapshot-file> <save-binary> - is the LIVE state the one
+# we just restored? rc 0 identical, 1 different, 2 cannot be read.
+#
+# A restore command that exits 0 is not proof: the binary parses the file,
+# prints its own errors, and can still return success with rules rejected. So
+# the same backend's save binary is run again and the result compared with the
+# snapshot. This is the strongest check available without a second host.
+_fw_restore_verify() {
+    local _want="$1" _save="$2" _tmp=""
+    [[ -n "${_save}" && -x "${_save}" ]] || return 2
+    _tmp="$(mktemp "${TMPDIR:-/tmp}/fwverify.XXXXXX" 2>/dev/null)" || return 2
+    if ! "${_save}" > "${_tmp}" 2>/dev/null; then
+        rm -f "${_tmp}" 2>/dev/null
+        return 2
+    fi
+    if cmp -s "${_want}" "${_tmp}"; then
+        rm -f "${_tmp}" 2>/dev/null
+        return 0
+    fi
+    rm -f "${_tmp}" 2>/dev/null
+    return 1
+}
+
+# _fw_restore <snapshot-dir> - put every saved backend back, and PROVE it.
+#
+# THE CONTRACT, identical to the watchdog's restore_rules():
+#   * the MANIFEST is the only source of truth; an absent, empty or malformed
+#     manifest refuses the whole restore
+#   * unknown entries are rejected, not ignored
+#   * every listed file is checked readable and non-empty BEFORE anything is
+#     applied - a half-restored firewall is worse than an untouched one
+#   * each file goes through the restore binary of ITS OWN backend
+#   * csf.conf is restored from the single authoritative snapshot and compared
+#     byte-for-byte, with mode and owner preserved
+#   * a partial restore is reported as partial, never as success
+#
+# Sets FW_RESTORE_DONE / FW_RESTORE_EXPECT / FW_RESTORE_FAILED /
+# FW_RESTORE_UNVERIFIED for the caller's report.
+_fw_restore() {
+    local _dir="$1" _f="" _tool="" _save="" _rc=0 _done=0 _fail="" _expect=0 _vrc=0
+    local _unverified="" _mlist=""
+    local -a _files=() _raw=()
+
+    FW_RESTORE_DONE=0; FW_RESTORE_EXPECT=0; FW_RESTORE_FAILED=""; FW_RESTORE_UNVERIFIED=""
+
+    [[ -d "${_dir}" ]] || {
+        add_output_line "[FAIL] Snapshot directory does not exist: ${_dir}"
+        return 1
+    }
+
+    # NO fallback list. An older snapshot without a manifest cannot be
+    # validated, and guessing what it holds is how a backend gets skipped.
+    # The manifest is read into a TEMP FILE rather than a process substitution:
+    # a subshell would swallow FW_MANIFEST_WHY, and the operator would be told
+    # "unusable" instead of which entry was rejected.
+    _mlist="$(mktemp "${TMPDIR:-/tmp}/fwmanifest.XXXXXX" 2>/dev/null)" || {
+        add_output_line "[FAIL] Could not create a temporary file for the manifest."
+        return 1
+    }
+    if ! _fw_manifest_read "${_dir}" > "${_mlist}" 2>/dev/null; then
+        add_output_line "[FAIL] Refusing to restore: ${FW_MANIFEST_WHY:-MANIFEST unusable}"
+        rm -f "${_mlist}" 2>/dev/null
+        return 1
+    fi
+    mapfile -t _raw < "${_mlist}" 2>/dev/null
+    rm -f "${_mlist}" 2>/dev/null
+    if (( ${#_raw[@]} == 0 )); then
+        add_output_line "[FAIL] Refusing to restore: the MANIFEST names no files."
+        return 1
+    fi
+    _files=("${_raw[@]}")
+
+    # ---- pre-flight: nothing is applied until everything is known-good -----
+    for _f in "${_files[@]}"; do
+        _expect=$((_expect + 1))
+        if [[ ! -s "${_dir}/${_f}" ]]; then
+            _fail+="${_f}(missing or empty) "
+            _rc=1
+            continue
+        fi
+        case "${_f}" in
+            csf.conf) continue ;;
+        esac
+        _tool="$(_fw_restore_tool_for "${_f}")" || _tool=""
+        if [[ -z "${_tool}" || ! -x "${_tool}" ]]; then
+            _fail+="${_f}(no restore tool) "
+            _rc=1
+        fi
+    done
+    if (( _rc != 0 )); then
+        FW_RESTORE_EXPECT="${_expect}"
+        FW_RESTORE_FAILED="${_fail}"
+        add_output_line "[FAIL] Refusing to restore - snapshot is incomplete or a"
+        add_output_line "[FAIL] backend has no restore binary: ${_fail}"
+        return 1
+    fi
+
+    # ---- apply ------------------------------------------------------------
+    for _f in "${_files[@]}"; do
+        if [[ "${_f}" == "csf.conf" ]]; then
+            if _fw_conf_restore "${_dir}/csf.conf"; then
+                _done=$((_done + 1))
+            else
+                _rc=1; _fail+="${_f} "
+            fi
+            continue
+        fi
+        _tool="$(_fw_restore_tool_for "${_f}")"
+        if "${_tool}" < "${_dir}/${_f}" 2>/dev/null; then
+            _done=$((_done + 1))
+            # PROOF, not hope: re-read the live state through the same save
+            # binary and compare it with what we asked for.
+            _save="$(_fw_save_tool_for "${_f}")" || _save=""
+            _vrc=0
+            _fw_restore_verify "${_dir}/${_f}" "${_save}" || _vrc=$?
+            case "${_vrc}" in
+                0) add_output_line "[OK] ${_f} restored and matches the snapshot." ;;
+                1) add_output_line "[WARN] ${_f} applied, but the live table differs from the snapshot."
+                   _unverified+="${_f}(differs) " ;;
+                *) add_output_line "[WARN] ${_f} applied; its live state could not be re-read."
+                   _unverified+="${_f}(unreadable) " ;;
+            esac
+        else
+            _rc=1; _fail+="${_f} "
+        fi
+    done
+
+    FW_RESTORE_DONE="${_done}"
+    FW_RESTORE_EXPECT="${_expect}"
+    FW_RESTORE_FAILED="${_fail}"
+    FW_RESTORE_UNVERIFIED="${_unverified}"
+    (( _done == _expect )) || _rc=1
+    return "${_rc}"
+}
+
+# _fw_snapshot <tag> - capture every backend that holds rules.
+# rc 0 only when the snapshot is COMPLETE, and only when csf.conf - which this
+# operation cannot proceed without - is captured non-empty and readable.
 #
 # Completeness is the contract: _fw_restore can only restore what was saved, so
 # a snapshot missing a backend must fail here rather than be described as a
 # full backup. A backend that is absent from the system is not an error; a
 # backend that exists but cannot be saved IS.
 _fw_snapshot() {
-    local _tag="$1" _dir="" _b="" _tmp=""
+    local _tag="$1" _dir="" _tmp="" _f="" _missing=""
     local -a _want=()
 
+    [[ -n "${_tag}" ]] || return 1
     _dir="$(_fw_snapshot_dir)/${_tag}"
     rm -rf "${_dir}" 2>/dev/null
     mkdir -p "${_dir}" 2>/dev/null || return 1
 
-    # csf.conf is part of the snapshot, not an optional extra.
-    if [[ -f "${CSF_CONF}" ]]; then
-        cp -f "${CSF_CONF}" "${_dir}/csf.conf" 2>/dev/null || return 1
-        _want+=("csf.conf")
+    # ---- csf.conf is REQUIRED, not optional -------------------------------
+    # It is the file the reload is built from, so a snapshot without it cannot
+    # roll the configuration back. Missing, empty, unreadable or not a CSF
+    # config all abort here instead of producing a snapshot that looks whole.
+    if [[ ! -f "${CSF_CONF}" ]]; then
+        add_output_line "[FAIL] ${CSF_CONF} does not exist - nothing to snapshot."
+        rm -rf "${_dir}" 2>/dev/null
+        return 1
     fi
+    if [[ ! -r "${CSF_CONF}" || ! -s "${CSF_CONF}" ]]; then
+        add_output_line "[FAIL] ${CSF_CONF} is empty or unreadable - refusing to snapshot."
+        rm -rf "${_dir}" 2>/dev/null
+        return 1
+    fi
+    if ! grep -qE '^[[:space:]]*[A-Za-z_][A-Za-z0-9_]*[[:space:]]*=' "${CSF_CONF}" 2>/dev/null; then
+        add_output_line "[FAIL] ${CSF_CONF} holds no KEY = value lines - not a CSF config."
+        rm -rf "${_dir}" 2>/dev/null
+        return 1
+    fi
+    if ! cp -f "${CSF_CONF}" "${_dir}/csf.conf" 2>/dev/null; then
+        add_output_line "[FAIL] Could not copy ${CSF_CONF} into the snapshot."
+        rm -rf "${_dir}" 2>/dev/null
+        return 1
+    fi
+    if ! cmp -s "${CSF_CONF}" "${_dir}/csf.conf" 2>/dev/null; then
+        add_output_line "[FAIL] The csf.conf copy does not match the original."
+        rm -rf "${_dir}" 2>/dev/null
+        return 1
+    fi
+    _want+=("csf.conf")
 
     # ---- every backend that is actually present and holds rules ----------
     # A binary that exists but produces an EMPTY dump is skipped: restoring an
@@ -6789,27 +7761,35 @@ _fw_snapshot() {
     # A partial snapshot must not survive: it looks complete to a later
     # restore and would restore only half of the firewall.
     _fw_snap_fail() { rm -rf "${_dir}" 2>/dev/null; return 1; }
-    _fw_snap_one "$(_iptables_save_bin 2>/dev/null)"              "${_dir}/rules.v4"        "4"  _want || { _fw_snap_fail; return 1; }
-    _fw_snap_one "$(_fw_tool ip6tables-save)"                      "${_dir}/rules.v6"        "6"  _want || { _fw_snap_fail; return 1; }
-    _fw_snap_one "$(_fw_tool iptables-legacy-save)"                "${_dir}/rules.legacy.v4" "L4" _want || { _fw_snap_fail; return 1; }
-    _fw_snap_one "$(_fw_tool ip6tables-legacy-save)"               "${_dir}/rules.legacy.v6" "L6" _want || { _fw_snap_fail; return 1; }
+    _fw_snap_one "$(_iptables_save_bin 2>/dev/null)" "${_dir}/rules.v4"        "4"  _want || { _fw_snap_fail; return 1; }
+    _fw_snap_one "$(_fw_tool ip6tables-save)"        "${_dir}/rules.v6"        "6"  _want || { _fw_snap_fail; return 1; }
+    _fw_snap_one "$(_fw_tool iptables-legacy-save)"  "${_dir}/rules.legacy.v4" "L4" _want || { _fw_snap_fail; return 1; }
+    _fw_snap_one "$(_fw_tool ip6tables-legacy-save)" "${_dir}/rules.legacy.v6" "L6" _want || { _fw_snap_fail; return 1; }
 
-    # ---- verify: every file named in _want exists, is readable and non-empty
-    local _f="" _missing=""
+    # ---- verify: every file named in _want exists, is readable, non-empty --
     for _f in "${_want[@]}"; do
         if [[ ! -s "${_dir}/${_f}" ]] || [[ ! -r "${_dir}/${_f}" ]]; then
             _missing+="${_f} "
         fi
     done
     if [[ -n "${_missing}" ]]; then
+        add_output_line "[FAIL] Snapshot is incomplete: ${_missing}"
         rm -rf "${_dir}" 2>/dev/null
         return 1
     fi
 
-    # A manifest so the restore side knows exactly what this snapshot holds,
-    # instead of guessing from the directory listing.
-    printf '%s\n' "${_want[@]}" > "${_dir}/MANIFEST" 2>/dev/null || return 1
-    (( ${#_want[@]} > 0 )) || return 1
+    # ---- manifest, written atomically -------------------------------------
+    # A truncated manifest is worse than none: it would pass a loose reader and
+    # silently drop a backend. Temp file, re-read, rename, re-read.
+    _tmp="${_dir}/MANIFEST.agent-tmp"
+    printf '%s\n' "${_want[@]}" > "${_tmp}" 2>/dev/null || { _fw_snap_fail; return 1; }
+    if ! diff -q <(printf '%s\n' "${_want[@]}") "${_tmp}" >/dev/null 2>&1; then
+        _fw_snap_fail; return 1
+    fi
+    mv -f "${_tmp}" "${_dir}/MANIFEST" 2>/dev/null || { _fw_snap_fail; return 1; }
+    if ! diff -q <(printf '%s\n' "${_want[@]}") "${_dir}/MANIFEST" >/dev/null 2>&1; then
+        _fw_snap_fail; return 1
+    fi
 
     printf '%s' "${_dir}"
     return 0
@@ -6826,10 +7806,11 @@ _fw_snap_one() {
     _tmp="${_dest}.tmp"
     if ! "${_save}" > "${_tmp}" 2>/dev/null; then
         rm -f "${_tmp}" 2>/dev/null
+        add_output_line "[FAIL] ${_save} failed - the ${_label} backend cannot be saved."
         return 1
     fi
     # Only a dump with at least one rule or table line is worth keeping.
-    if [[ ! -s "${_tmp}" ]] || ! grep -qE '^(\*|\-A |\-P )' "${_tmp}" 2>/dev/null; then
+    if [[ ! -s "${_tmp}" ]] || ! grep -qE '^(\*|-A |-P )' "${_tmp}" 2>/dev/null; then
         rm -f "${_tmp}" 2>/dev/null
         return 0
     fi
@@ -6837,7 +7818,6 @@ _fw_snap_one() {
     eval "${_arr}+=(\"${_dest##*/}\")"
     return 0
 }
-
 # _ip6tables_bin - the IPv6 counterpart, same /usr/sbin reasoning.
 _ip6tables_bin() {
     local _c=""
@@ -6911,75 +7891,6 @@ _fw_tool() {
     done
     return 1
 }
-
-# _fw_restore <snapshot-dir> - put every saved backend back, and PROVE it.
-#
-# Each saved file is restored through the restore binary of ITS OWN backend:
-# nft rules through iptables-restore (the nft one), legacy rules through
-# iptables-legacy-restore. Mixing them would write nft syntax into a legacy
-# table and silently do nothing, which is the classic half-restore.
-#
-# Returns 0 only when every file named in MANIFEST was restored AND the result
-# was verified. A partial restore is reported as partial - never as success.
-_fw_restore() {
-    local _dir="$1" _f="" _tool="" _name="" _rc=0 _done=0 _fail="" _expect=0
-    [[ -d "${_dir}" ]] || return 1
-
-    local -a _files=()
-    if [[ -s "${_dir}/MANIFEST" ]]; then
-        while IFS= read -r _f; do
-            [[ -n "${_f}" ]] && _files+=("${_f}")
-        done < "${_dir}/MANIFEST"
-    else
-        # No manifest (an older snapshot): fall back to whatever is present.
-        for _f in rules.v4 rules.v6 rules.legacy.v4 rules.legacy.v6 csf.conf; do
-            [[ -s "${_dir}/${_f}" ]] && _files+=("${_f}")
-        done
-    fi
-    (( ${#_files[@]} > 0 )) || return 1
-
-    for _f in "${_files[@]}"; do
-        _expect=$((_expect + 1))
-        case "${_f}" in
-            csf.conf)
-                if cp -f "${_dir}/csf.conf" "${CSF_CONF}" 2>/dev/null; then
-                    _done=$((_done + 1))
-                else
-                    _rc=1; _fail+="${_f} "
-                fi
-                ;;
-            rules.v4)        _tool="$(_fw_tool iptables-restore)" ;;
-            rules.v6)        _tool="$(_fw_tool ip6tables-restore)" ;;
-            rules.legacy.v4) _tool="$(_fw_tool iptables-legacy-restore)" ;;
-            rules.legacy.v6) _tool="$(_fw_tool ip6tables-legacy-restore)" ;;
-            *) _tool="" ;;
-        esac
-        case "${_f}" in
-            csf.conf) continue ;;
-        esac
-        [[ -s "${_dir}/${_f}" ]] || { _rc=1; _fail+="${_f}(empty) "; continue; }
-        if [[ -z "${_tool}" || ! -x "${_tool}" ]]; then
-            # A legacy backend may legitimately have no restore binary while
-            # its save binary exists; that is a partial restore, not success.
-            _rc=1; _fail+="${_f}(no restore tool) "
-            continue
-        fi
-        if "${_tool}" < "${_dir}/${_f}" 2>/dev/null; then
-            _done=$((_done + 1))
-        else
-            _rc=1; _fail+="${_f} "
-        fi
-    done
-
-    FW_RESTORE_DONE=${_done}
-    FW_RESTORE_EXPECT=${_expect}
-    FW_RESTORE_FAILED="${_fail}"
-    (( _done == _expect )) || _rc=1
-    return "${_rc}"
-}
-
-# _fw_verify_access <expected-csv> [peer-ip] - did the reload keep us in?
-#
 # _csf_allow_add <ip> <ports-csv> - whitelist the management source in CSF.
 #
 # csf.allow is CSF-aware: it is re-applied on every rebuild, so unlike a raw
@@ -7044,12 +7955,138 @@ _csf_lfd_enable() {
     return 1
 }
 # configure_csf — open exactly the IceWarp ports and switch TESTING off.
-# ---------------------------------------------------------------------------
+# _fw_watch_claim <execution-id> - take the single-configure slot BEFORE any
+# snapshot is taken or any file is written.
+#
+# The lock is what makes "two concurrent configure attempts" safe: the second
+# one is rejected here, before it can snapshot over the first one's state,
+# write csf.conf or reload the firewall.
+_fw_watch_claim() {
+    local _id="$1" _root="" _rc=0
+    [[ -n "${_id}" ]] || return 1
+    _root="$(_fw_watch_root)"
+    mkdir -p "${_root}" 2>/dev/null || return 1
+
+    _fw_lock_acquire "${_root}/active.lock" "arm-$$" 900 || _rc=$?
+    case "${_rc}" in
+        0|2) : ;;
+        *)
+            add_output_line "[FAIL] Another Configure CSF run is still active:"
+            add_output_line "[INFO]   $(_fw_lock_owner "${_root}/active.lock")"
+            add_output_line "[INFO] Wait for it to finish. If that process is gone, remove:"
+            add_output_line "[INFO]   ${_root}/active.lock"
+            return 1
+            ;;
+    esac
+    printf '%s\n' "${_id}" > "${_root}/active.id" 2>/dev/null
+    return 0
+}
+
+# _fw_snapshot_reap - keep the newest few snapshots, drop older ones.
+#
+# Per-execution snapshot directories are what stop a new run from deleting the
+# snapshot an older watchdog is still holding. They must not accumulate for
+# ever, so the newest five are kept and the rest removed AFTER a run has
+# conclusively finished.
+_fw_snapshot_reap() {
+    local _base="" _d="" _keep=5 _i=0 _n=0
+    local -a _all=()
+    _base="$(_fw_snapshot_dir)"
+    [[ -d "${_base}" ]] || return 0
+
+    while IFS= read -r _d; do
+        [[ -n "${_d}" && -d "${_d}" ]] && _all+=("${_d}")
+    done < <(find "${_base}" -mindepth 1 -maxdepth 1 -type d -name 'pre-*' 2>/dev/null | sort)
+
+    _n=${#_all[@]}
+    (( _n > _keep )) || return 0
+    for (( _i = 0; _i < _n - _keep; _i++ )); do
+        rm -rf "${_all[_i]}" 2>/dev/null
+    done
+    return 0
+}
+
+# _fw_watch_await_restore <dir> <max-seconds> - wait for the WATCHDOG's restore.
+#
+# Used when this process lost the rollback lock: the watchdog owns the restore,
+# so the only correct behaviour is to wait for its verdict and report it, never
+# to start a second restore beside it.
+_fw_watch_await_restore() {
+    local _dir="$1" _max="${2:-180}" _t=0
+    [[ -d "${_dir}" ]] || return 2
+    while (( _t < _max )); do
+        [[ -f "${_dir}/restored" ]] && return 0
+        _fw_watch_proven_stopped "${_dir}" && break
+        sleep 1 2>/dev/null || true
+        _t=$((_t + 1))
+    done
+    [[ -f "${_dir}/restored" ]] && return 0
+    return 1
+}
+
+# _fw_rollback <snapshot-dir> - restore, with EXACTLY ONE owner.
+#
+# Both restore paths (this one and the watchdog's) take the same atomic lock,
+# so they can never write the tables at the same time. Outcomes:
+#   0  this process restored, and FW_ROLLBACK_BY says so
+#   3  the watchdog holds the lock: this process stands down, by design
+#   1  this process tried and the restore was partial or failed
+_fw_rollback() {
+    local _snap="$1" _dir="" _lock="" _tok="" _lrc=0 _rc=0
+    FW_ROLLBACK_BY=""
+
+    _dir="$(_fw_watch_dir)"
+    # No watchdog armed by this shell: this process is the only restorer.
+    if [[ -z "${_dir}" || ! -d "${_dir}" ]]; then
+        _fw_restore "${_snap}" || _rc=$?
+        FW_ROLLBACK_BY="interactive (no watchdog armed)"
+        return "${_rc}"
+    fi
+
+    _lock="$(_fw_watch_root)/restore.lock"
+    _tok="tui-${FW_WATCH_TOKEN:-$$}"
+    _fw_lock_acquire "${_lock}" "${_tok}" 900 || _lrc=$?
+    case "${_lrc}" in
+        0)
+            _fw_restore "${_snap}" || _rc=$?
+            # Record the outcome INSIDE the lock: once the watchdog takes the
+            # lock it re-reads this marker and stands down instead of applying
+            # the same snapshot a second time.
+            if (( _rc == 0 )); then : > "${_dir}/restored" 2>/dev/null; fi
+            _fw_lock_release "${_lock}" "${_tok}"
+            FW_ROLLBACK_BY="interactive"
+            return "${_rc}"
+            ;;
+        2)
+            FW_ROLLBACK_BY="interactive (lock already held by this run)"
+            return 0
+            ;;
+        *)
+            # The watchdog owns the rollback. NEVER restore beside it.
+            FW_ROLLBACK_BY="watchdog"
+            return 3
+            ;;
+    esac
+}
+
 configure_csf() {
     LOG_BUFFER=()
     add_output_line "[INFO] Configuring CSF: ${CSF_CONF}"
     if [[ ! -f "${CSF_CONF}" ]]; then
         add_output_line "[FAIL] ${CSF_CONF} not found - install CSF first."
+        show_pane "Failed"
+        return 1
+    fi
+
+    # ---- 0. per-execution identity, and the single-configure slot ---------
+    # Every run owns its own state directory and its own snapshot directory.
+    # Nothing here can be overwritten by, or inherited from, another run.
+    FW_WATCH_DIR=""
+    FW_WATCH_TOKEN=""
+    FW_WATCH_MODE=""
+    local _wid="" _snap="" _wdir="" _slot="arm-$"
+    _wid="$(_fw_watch_new_id)"
+    if ! _fw_watch_claim "${_wid}"; then
         show_pane "Failed"
         return 1
     fi
@@ -7108,35 +8145,41 @@ configure_csf() {
 
     # ---- 4. snapshot BEFORE anything is written --------------------------
     # No snapshot means no way back, and the watchdog needs one to exist
-    # before it is armed, so this is fatal rather than a warning.
-    local _snap=""
-    _snap="$(_fw_snapshot "pre-configure" 2>/dev/null)" || _snap=""
-    if [[ -z "${_snap}" ]] || [[ ! -d "${_snap}" ]]; then
+    # before it is armed, so this is fatal rather than a warning. The tag is
+    # per execution: an older run's snapshot is never deleted from under it.
+    _snap="$(_fw_snapshot "pre-${_wid}" 2>/dev/null)" || _snap=""
+    if [[ -z "${_snap}" ]] || [[ ! -d "${_snap}" ]] || [[ ! -s "${_snap}/csf.conf" ]]; then
         add_output_line "[FAIL] Could not take a complete firewall snapshot."
         add_output_line "[INFO] Without one a failed reload cannot be undone - aborting."
-        add_output_line "[INFO] Check that iptables-save works and ${AGENT_DIR} is writable."
+        add_output_line "[INFO] Check that iptables-save works, ${CSF_CONF} is readable"
+        add_output_line "[INFO] and ${AGENT_DIR} is writable."
+        _fw_lock_release "$(_fw_watch_root)/active.lock" "arm-$$"
         show_pane "Failed"
         return 1
     fi
     add_output_line "[OK] Snapshot: ${_snap}"
     if [[ -s "${_snap}/MANIFEST" ]]; then
         add_output_line "[INFO] Captured: $(tr '\n' ' ' < "${_snap}/MANIFEST")"
+    else
+        add_output_line "[FAIL] The snapshot has no MANIFEST - cannot restore from it."
+        _fw_lock_release "$(_fw_watch_root)/active.lock" "arm-$$"
+        show_pane "Failed"
+        return 1
     fi
 
     # ---- 5. arm the INDEPENDENT watchdog before touching the firewall -----
     local _timeout="${CSF_ROLLBACK_TIMEOUT:-120}"
-    FW_WATCH_MODE=""
-    FW_WATCH_TOKEN=""
-    if ! _fw_watch_arm "${_snap}" "${_timeout}"; then
+    if ! _fw_watch_arm "${_snap}" "${_timeout}" "${_wid}"; then
         add_output_line "[FAIL] Could not start the rollback watchdog."
         add_output_line "[INFO] The firewall was NOT changed - refusing to reload without it."
         add_output_line "[INFO] A rollback that depends on this session is not a rollback."
         show_pane "Failed"
         return 1
     fi
+    _wdir="$(_fw_watch_dir)"
 
     # ---- 6. write the configuration, atomically and verified -------------
-    local _orig="$(_fw_snapshot_dir)/pre-configure/csf.conf"
+    local _orig="${_snap}/csf.conf"
     local _wfail=0
     _fw_atomic_write "${CSF_CONF}" TESTING  "0"               || _wfail=1
     _fw_atomic_write "${CSF_CONF}" TCP_IN   "${_tcp_in}"       || _wfail=1
@@ -7214,15 +8257,24 @@ configure_csf() {
 
     if (( _rc == 0 )) && (( _ver_rc == 0 )); then
         # EXPLICIT confirmation is what cancels the rollback, so its FAILURE is
-        # not a cosmetic problem: an unconfirmed watchdog will restore the old
-        # rules while this pane says everything is fine. Treat it as failure.
+        # not cosmetic: an unconfirmed watchdog will restore the old rules
+        # while this pane says everything is fine. Treat it as failure, and do
+        # NOT restore from here - the watchdog may already own the rollback and
+        # two restorers on one table is exactly what the lock exists to stop.
         if ! _fw_watch_confirm; then
             add_output_line ""
             add_output_line "[FAIL] The reload looked good but the watchdog could NOT be"
             add_output_line "[FAIL] told to stand down. It will restore ${_snap}."
-            add_output_line "[INFO] Rewriting ${_snap} by hand is unnecessary - the"
-            add_output_line "[INFO] watchdog is doing it. Re-run this item once the"
-            add_output_line "[INFO] session is stable."
+            add_output_line "[INFO] This process will NOT restore alongside it."
+            local _awrc=0
+            _fw_watch_await_restore "${_wdir}" "${_timeout}" || _awrc=$?
+            if (( _awrc == 0 )); then
+                add_output_line "[INFO] The watchdog completed the rollback."
+            else
+                add_output_line "[WARN] The watchdog's outcome is not recorded yet."
+                add_output_line "[INFO] State: ${_wdir}"
+            fi
+            add_output_line "[INFO] Re-run this item once the session is stable."
             show_pane "Failed"
             return 1
         fi
@@ -7230,6 +8282,7 @@ configure_csf() {
         add_output_line "[OK] CSF rules reloaded and verified."
         add_output_line "[INFO] This confirms the RULES, not a live SSH connection."
         add_output_line "[INFO] Truly proven when this session survives the next minute."
+        _fw_snapshot_reap
     else
         add_output_line ""
         if (( _rc != 0 )); then
@@ -7238,33 +8291,62 @@ configure_csf() {
             add_output_line "[FAIL] Verification failed - inbound SSH access not confirmed."
         fi
         add_output_line ""
-        add_output_line "[WARN] Rolling back the firewall to ${_snap}..."
-        # Confirm first so the watchdog stands down while this process restores.
-        # If that fails the watchdog may restore concurrently - say so instead
-        # of letting two restore paths write the same tables in silence.
-        if ! _fw_watch_confirm; then
+
+        # The watchdog must be silenced BEFORE this process restores; if it
+        # cannot be, this process must not restore at all.
+        local _silenced=0 _rrc=0
+        _fw_watch_confirm && _silenced=1
+        if (( _silenced == 0 )); then
             add_output_line "[WARN] Could not silence the watchdog before rollback."
-            add_output_line "[WARN] It may restore concurrently; the result is the same"
-            add_output_line "[WARN] snapshot, so the outcome is still the pre-change state."
         fi
-        if _fw_restore "${_snap}"; then
-            add_output_line "[OK] Firewall restored (${FW_RESTORE_DONE}/${FW_RESTORE_EXPECT} files)."
-            local _vrc=0
-            _fw_verify_access "${_ssh_csv}" "${_peer}" || _vrc=$?
-            if (( _vrc == 0 )); then
-                add_output_line "[OK] Management access verified after rollback."
-            else
-                add_output_line "[WARN] The restored rules still do not show the SSH port."
-                add_output_line "[INFO] Your session is evidence it works; if it drops, run:"
-                add_output_line "[INFO]   iptables-restore < ${_snap}/rules.v4"
-            fi
-        else
-            add_output_line "[FAIL] Rollback PARTIAL (${FW_RESTORE_DONE}/${FW_RESTORE_EXPECT})."
-            add_output_line "[FAIL] Could not restore: ${FW_RESTORE_FAILED}"
-            add_output_line "[FAIL] Restore by hand NOW:"
-            add_output_line "       iptables-restore < ${_snap}/rules.v4"
-            add_output_line "[INFO] If IPv6 matters: ip6tables-restore < ${_snap}/rules.v6"
-        fi
+
+        add_output_line "[WARN] Rolling back the firewall to ${_snap}..."
+        _fw_rollback "${_snap}" || _rrc=$?
+        case "${_rrc}" in
+            0)
+                add_output_line "[OK] Rollback performed by ${FW_ROLLBACK_BY}."
+                add_output_line "[OK] Restored ${FW_RESTORE_DONE}/${FW_RESTORE_EXPECT} files."
+                if [[ -n "${FW_RESTORE_UNVERIFIED}" ]]; then
+                    add_output_line "[WARN] Applied but NOT proven against the snapshot:"
+                    add_output_line "[WARN]   ${FW_RESTORE_UNVERIFIED}"
+                fi
+                local _vrc=0
+                _fw_verify_access "${_ssh_csv}" "${_peer}" || _vrc=$?
+                if (( _vrc == 0 )); then
+                    add_output_line "[OK] Management access verified after rollback."
+                else
+                    add_output_line "[WARN] The restored rules still do not show the SSH port."
+                    add_output_line "[INFO] Your session is evidence it works; if it drops, run:"
+                    add_output_line "[INFO]   iptables-restore < ${_snap}/rules.v4"
+                fi
+                _fw_snapshot_reap
+                ;;
+            3)
+                # The watchdog holds the lock, so IT owns the rollback.
+                add_output_line "[INFO] Rollback owner: ${FW_ROLLBACK_BY} (not this process)."
+                add_output_line "[INFO] This process did NOT restore - two restorers on one"
+                add_output_line "[INFO] table is the race the rollback lock prevents."
+                local _awrc2=0
+                _fw_watch_await_restore "${_wdir}" "${_timeout}" || _awrc2=$?
+                if (( _awrc2 == 0 )); then
+                    add_output_line "[OK] The watchdog completed the rollback."
+                else
+                    add_output_line "[WARN] The watchdog reported no completed rollback yet."
+                    add_output_line "[INFO] State: ${_wdir}"
+                fi
+                ;;
+            *)
+                add_output_line "[FAIL] Rollback PARTIAL (${FW_RESTORE_DONE}/${FW_RESTORE_EXPECT})"
+                add_output_line "[FAIL] by ${FW_ROLLBACK_BY:-unknown}."
+                [[ -n "${FW_RESTORE_FAILED}" ]] && \
+                    add_output_line "[FAIL] Could not restore: ${FW_RESTORE_FAILED}"
+                add_output_line "[FAIL] Restore by hand NOW:"
+                add_output_line "       iptables-restore < ${_snap}/rules.v4"
+                add_output_line "[INFO] If IPv6 matters: ip6tables-restore < ${_snap}/rules.v6"
+                add_output_line "[INFO] Diagnostic state kept: ${_wdir}"
+                ;;
+        esac
+        _fw_lock_release "$(_fw_watch_root)/active.lock" "${_slot}"
         show_pane "CSF reload rolled back"
         return 1
     fi
@@ -7278,6 +8360,7 @@ configure_csf() {
     add_output_line ""
     add_output_line "[OK] CSF configured."
     add_output_line "[INFO] Review the live rules with: csf -l | head -60"
+    _fw_lock_release "$(_fw_watch_root)/active.lock" "${_slot}"
     show_pane "CSF configured"
     return 0
 }

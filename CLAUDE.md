@@ -30,21 +30,11 @@ Do not trust a summary or a previous claim about the repository state. Verify on
 
 ---
 
-## 2. CODE STYLE
+## 2. CODE STYLE & TDD
 
-- Always write failing tests BEFORE implementation.
-- Use Bash/Pester for tests (depending on platform).
-- Test names must describe behavior (e.g., "should_return_warn_when_disk_full").
-- For any new feature or bug fix, write the test first, show it fails, then implement the minimal code to pass it.
-
----
-
-## 3. TDD & Testing Conventions
-
-- Always write failing tests BEFORE implementation.
-- Use Bash/Pester for tests (depending on platform).
-- Test names must describe behavior (e.g., "should_return_warn_when_disk_full").
-- For any new feature or bug fix, write the test first, show it fails, then implement the minimal code to pass it.
+- **Write the failing test FIRST**, show it fails, then implement the minimum
+  that makes it pass. Test names describe behaviour, not implementation.
+- Bash tests live in `tests/` and run with `./tests/run.sh` (see 5.4).
 
 ---
 
@@ -159,11 +149,16 @@ Rules for future changes:
 - The following are explicitly FORBIDDEN:
   - `maintenance/` directory (dev testing only)
   - `patches/` directory (patches belong in git history)
-  - `tests/` directory (test fixtures)
   - `health/` directory
   - `docs/tool-search/` (tool.sh output exports)
   - Any `.py`, `.ps1`, `.js`, `.ts`, `.md` files beyond `README.md`, `CLAUDE.md`, `CHANGELOG.md`, `handoff.md`, and `docs/PROJECT_OVERVIEW.md`
   - `docker-compose.yml`, `tool.*` help files, `tool-search.tar.gz`, `.env.example`
+- **`tests/` is the ONE allowed exception, and only in this form.** A test
+  suite that lives in `/tmp` is not reproducible: a fresh clone cannot run it
+  and nobody else can verify a claim about it. `tests/` therefore holds Bash
+  tests plus the shared harness only - no fixtures, no data files, no
+  dependencies. `package.sh` never includes it, so it cannot reach a server.
+  Run everything with `./tests/run.sh`; it fails if any suite fails.
 - The tarball `linux-agent.tar.gz` must contain ONLY: `agent.sh`, `VERSION`, `config/`, `lib/`, `collectors/`
 
 ### 5.5 Minimal Packages — NEVER install a desktop stack (ABSOLUTE)
@@ -326,15 +321,12 @@ transaction. The rules below are invariants, not preferences.
   stale confirmation cannot cancel a new run, and `restored` makes a second
   invocation a no-op. A failed arm **aborts the action** - a rollback that
   depends on this session is not a rollback.
-- **Verification must read the INPUT chain, not the table.** `iptables -S`
-  dumps every chain, so `--dport 22` in OUTPUT or FORWARD once satisfied an
-  INPUT check. `_fw_input_rules` asks for `-S INPUT`; `_fw_chain_allows_port`
-  requires the rule's own chain to be INPUT, its verdict ACCEPT, and the port
-  as a destination port. A DROP never counts. A missing tool or unreadable
-  chain is a FAILURE. **What this proves:** the live INPUT chains accept the
-  SSH ports. **What it cannot prove:** that a specific established session
-  survives - that needs conntrack, and true end-to-end proof needs a new
-  connection from the management host, which the server cannot make.
+- **Verification reads the INPUT chain, never the whole table.** `iptables -S`
+  dumps every chain, so `--dport 22` in OUTPUT once satisfied an INPUT check.
+  **Proves:** the INPUT chain admits a NEW TCP packet to the SSH port.
+  **Cannot prove:** that an existing session survives (conntrack), or that a
+  new connection really completes - only a probe from the management host can
+  show that, and the server cannot make it to itself.
 - **Snapshot completeness is a contract, not a claim.** Each backend is
   saved through its own save binary; an existing backend that cannot be saved
   fails the snapshot; an EMPTY dump is skipped (restoring it would wipe a
@@ -355,31 +347,62 @@ transaction. The rules below are invariants, not preferences.
 - **Peer detection refuses to guess.** Bracketed IPv6 is unwrapped; with more
   than one established SSH session the function returns nothing and the
   operator is asked. Every candidate passes `_is_ip_addr` first.
-- **The watchdog restores from MANIFEST, never a fixed list.** A hardcoded
-  list silently omitted `rules.legacy.v6`, so that backend was never restored
-  while success was reported. Unknown manifest entries are rejected, every
-  listed file is verified before anything is applied, and each file goes
-  through its own backend's restore binary.
-- **An SSH check requires TCP.** Testing the destination port without the
-  protocol let a UDP `ACCEPT` on 22 pass. `_fw_rule_matches` tests chain,
-  verdict, protocol and port as separate tokens; substring matching cannot
-  distinguish `22` from `2222` or a `DROP` from an `ACCEPT`.
-- **A supplied peer must be verified, not warned about.** A missing
-  `INPUT ACCEPT` for the management source now FAILS, per address family.
-- **`csf.conf` rollback uses ONE authoritative snapshot**, restored atomically
-  and compared byte-for-byte. `.agent-bak` is never a fallback: it can hold a
-  partial write.
+- **The watchdog restores from MANIFEST.** A hardcoded list silently omitted
+  `rules.legacy.v6`; unknown entries are rejected and every listed file is
+  verified before anything is applied, each through its own backend's binary.
+- **An SSH check requires TCP and the ORDER matters.** A UDP `ACCEPT` on 22
+  once passed, and so did an `ACCEPT` sitting behind an earlier `DROP`.
+- **A supplied peer must be verified, not warned about**, and WITH the port.
+- **`csf.conf` rollback uses ONE authoritative snapshot**, atomic and
+  byte-compared. `.agent-bak` is never a fallback: it can hold a partial write.
 - **A confirmation that cannot be persisted is a FAILURE**, not a warning: an
-  unconfirmed watchdog restores the old rules, so reporting success would be a
-  lie. The deadline is monotonic (`SECONDS`) with one final decision, and the
-  rollback claim is token-scoped so a stale claim is taken over, not honoured.
+  unconfirmed watchdog restores, so reporting success would be a lie.
 - **`systemd-run` startup is proven by `ActiveState=active` AND a non-zero
-  `MainPID`.** `list-units` also lists exited units, so it proves nothing. No
-  provable mode means no reload: `configure_csf` aborts before `csf -r`.
+  `MainPID`.** `list-units` lists exited units too. No provable mode means no
+  reload: `configure_csf` aborts before `csf -r`.
 - **Backend coverage is bounded and stated.** Captured/restored: `rules.v4`,
-  `rules.v6`, `rules.legacy.v4`, `rules.legacy.v6`, `csf.conf`. Outside the
-  contract: native nftables rulesets, tables owned by other tools, conntrack
-  state. Never claim complete firewall rollback.
+  `rules.v6`, `rules.legacy.v4`, `rules.legacy.v6`, `csf.conf`. Outside:
+  native nftables rulesets, other tools' tables, conntrack. Never claim
+  complete firewall rollback.
+- **Every watchdog execution owns its state.** `${AGENT_DIR}/fw/watch/<id>/`
+  holds that run's snapshot reference, token, confirmation, lock, markers, log,
+  unit name and pid. A shared directory made every marker ambiguous: a
+  `restored` from run N disabled run N+1, an old `confirmed` cancelled a new
+  run, and a new run overwrote the token of a watcher nobody could stop. A new
+  execution must never overwrite a live one, and cleanup happens only after the
+  watcher is conclusively gone - a failed startup or partial rollback KEEPS its
+  directory as evidence.
+- **The rollback lock is `flock(1)`, not a hand-rolled claim.** The previous
+  existence-check/read/remove/write sequence was not atomic, so two processes
+  could both pass it and both restore. `flock` is enforced by the kernel on a
+  persistent lock file and is released when the holder dies, which also removes
+  stale-lock recovery. `mkdir` remains as an atomic fallback, and the lock
+  records token, pid and start time. Only the owner may release it.
+- **Verification walks the chain.** `_fw_input_verdict` evaluates one packet -
+  proto=tcp, dport, source, state=NEW - in rule order, following user chains and
+  the chain policy, so an earlier `DROP`, a `REJECT`, or a jump into a dropping
+  chain fails the check even when a later `ACCEPT` names the port. A rule with
+  no protocol, `-m set`, `-m recent`, an unknown interface or a missing chain is
+  **UNVERIFIABLE**, which counts as failure. Both `iptables -S` and
+  `iptables-save` formats are read.
+- **The peer is verified with the port.** A source-only `ACCEPT` for unrelated
+  traffic is not SSH access; the source is one dimension of the same packet.
+- **Both restore paths share one contract.** The interactive `_fw_restore`
+  validates the MANIFEST, refuses an incomplete snapshot before applying
+  anything, uses each backend's own binary, restores `csf.conf` byte-verified,
+  and has NO fallback list. After applying it re-reads each backend through its
+  own save binary and compares; a difference is reported, never assumed.
+- **One owner of the rollback.** The interactive path takes the same lock as
+  the watchdog and stands down (`rc 3`) if it cannot, reporting that the
+  watchdog owns the rollback. Two restorers must never write the tables.
+- **`csf.conf` is REQUIRED in a snapshot.** Missing, empty, unreadable or
+  non-CSF content fails the snapshot; the copy is compared with the original
+  and the MANIFEST is written atomically.
+- **`nft flush ruleset` is never issued.** CSF's rules ARE nft tables under
+  `iptables-nft`, so flushing the ruleset would destroy them along with
+  everyone else's. On Rocky 9 the xtables binaries are alternatives-managed and
+  `iptables-legacy` owns a SEPARATE set of tables, which is why both are
+  captured and restored unchanged.
 
 **Reverse proxy — plain and minimal, but over TLS.** Nginx terminates TLS for
 the client and proxies to IceWarp's **TLS** port on loopback, so IceWarp sees a
@@ -898,101 +921,30 @@ For **health rule** changes:
 
 ---
 
-## 5. Graphify Context
+## 5. Code Graph (optional)
 
-### Code Graph Location
-The repository includes a **Graphify-generated code graph** at:
-```
-graphify-out/
-├── graph.json          # 313 nodes, 249 edges, 92 communities
-├── GRAPH_REPORT.md     # Human-readable analysis
-├── graph.html          # Interactive visualization
-└── cache/              # AST cache for incremental updates
-```
-
-### How to Query
-```bash
-# Symbol relationships
-graphify query "how does health evaluation reach the PDF reports?"
-
-# Function explanation
-graphify explain "evaluate_health()"
-
-# Path tracing between functions
-graphify path "evaluate_health()" "build_pdf()"
-
-# Find highly-connected nodes
-graphify god-nodes
-
-# Rebuild graph
-graphify extract . --code-only
-graphify cluster-only . --no-label
-```
-
-### Limitations
-- Collectors are loaded dynamically with `source` — cross-file call edges are **not** fully resolved
-- Graph represents static analysis only; runtime behavior may differ
-- Use for symbol inventory and intra-file relationships, not complete call graph
+`graphify-out/` is gitignored. Regenerate with `graphify extract . --code-only`
+if you want it; collectors are `source`d dynamically, so cross-file call edges
+are not resolved and the graph is a symbol inventory, not a call graph.
 
 ---
-
 ## 6. Repository Structure
 
 ```
-icewarp-health-agent-remote-cli/
-├── agent.sh                    # Entry point (stateless, no auto-update)
-├── VERSION                     # Agent version (0.8.1)
-├── CLAUDE.md                   # This file
-├── README.md                   # User documentation
-├── CHANGELOG.md                # Version history
-├── config/
-│   ├── agent.conf              # Agent settings (MONITOR_URL, timeouts, etc.)
-│   ├── icewarp.conf            # IceWarp paths, SSL, DNS, hostname
-│   ├── recommended.conf        # Configurator desired state
-│   └── checklist.conf.pdf      # Checklist source of truth
-├── lib/
-│   ├── common.sh               # Shared helpers, DATA[], collector_set()
-│   ├── health.sh               # Health evaluation + check registry (9 pillars)
-│   ├── json.sh                 # Type-aware JSON builder (v1, flat)
-│   ├── json_v2.sh              # health.v2.json envelope builder
-│   ├── pdf.sh                  # Technical report (native PDF)
-│   ├── management_report.sh    # Executive report (native PDF)
-│   ├── transport.sh            # JSON POST to monitoring server
-│   └── configurator.sh         # --config dry-run and --apply
-├── collectors/                 # 81 collectors in 14 categories
-│   ├── icewarp/                # IceWarp-specific settings
-│   ├── security/               # Security policies, DNSBL, intrusion
-│   ├── smtp/                   # SMTP limits, relay
-│   ├── storage/                # Disk usage
-│   ├── system/                 # OS-level checks
-│   ├── watchdog/               # Watchdog percentages
-│   ├── logging/                # Mail queue, SQL auth log
-│   ├── mailserver/             # Advanced mail server settings
-│   ├── os/                     # CPU, memory, updates, time sync
-│   ├── queue/                  # Incoming queue, retry
-│   ├── general/                # Date, OS, version
-│   ├── http/                   # HTTP service
-│   ├── dns/                    # DNS records (SPF, DKIM, DMARC, PTR)
-│   └── fulltext/               # Full-text search
-├── maintenance/                # Development tools
-│   ├── collector_tester.sh     # Run single collector
-│   └── collectors_validity_checker.sh  # Validate all collectors
-├── docs/                       # Documentation
-│   ├── schema/health.v2.schema.json  # JSON Schema for health.v2.json
-│   ├── checklist-map.md        # Checklist item → collector mapping
-│   ├── checklist-coverage.md   # Coverage analysis
-│   ├── update-log.md           # Change ledger
-│   └── tool-search/            # tool.sh output exports
-├── graphify-out/               # Code graph (regenerate as needed)
-├── output/                     # Runtime artifacts (gitignored)
-│   ├── health.json
-│   ├── report.pdf
-│   └── management_report.pdf
-└── logs/                       # Runtime logs (gitignored)
+agent.sh            entry point (stateless)
+bootstrap.sh        curl|bash TUI; installs and configures everything
+package.sh          builds linux-agent.tar.gz
+VERSION             agent + checklist version
+config/             agent.conf, icewarp.conf, recommended.conf, checklist
+lib/                common, health, json, json_v2, pdf, management_report,
+                    transport, configurator
+collectors/         81 collectors in 14 categories
+tests/              ./tests/run.sh (see 5.4 - the ONLY dev directory allowed)
+docs/               schema + checklist maps
+output/, logs/      runtime artifacts, gitignored
 ```
 
 ---
-
 ## 7. Commands Reference
 
 ### Normal Operation
@@ -1012,10 +964,8 @@ icewarp-health-agent-remote-cli/
 
 ### Development/Diagnostics
 ```bash
-bash -n agent.sh lib/*.sh collectors/**/*.sh        # Syntax check
-./maintenance/collector_tester.sh <collector>       # Run one collector, print DATA keys
-./maintenance/collectors_validity_checker.sh        # Run all + validate health.json
-./maintenance/collectors_validity_checker.sh --list # List validation checks
+bash -n bootstrap.sh agent.sh lib/*.sh              # Syntax check
+./tests/run.sh                                      # The whole test suite
 ```
 
 ---

@@ -5,7 +5,61 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
-### Fixed
+### Fixed (fifth corrective pass - watchdog lifecycle, atomic lock, semantics)
+
+- **Every watchdog execution now owns its state.** One shared state directory
+  made every marker ambiguous: a `restored` left by run N made run N+1 exit
+  without restoring, a `confirmed` from an earlier run could cancel a new one,
+  and a new run overwrote the token of a watcher nobody could then stop. Each
+  execution gets `fw/watch/<id>/` with its own snapshot reference, token,
+  confirmation, lock, markers, log, unit name and pid. A stale directory can
+  no longer disable a later run, and a new run cannot overwrite a live one.
+  A completed execution is reaped only after it is CONCLUSIVELY finished; a
+  failed startup or partial rollback keeps its directory as evidence.
+- **The rollback lock is real mutual exclusion.** The previous claim did an
+  existence check, read, remove and write, so two processes could pass the
+  check together and both restore. It is now `flock(1)` on a persistent lock
+  file - atomic in the kernel, released automatically when the holder dies, so
+  a crashed restorer cannot block recovery - with an atomic `mkdir` fallback
+  for environments without util-linux. The lock records token, pid and start
+  time, and is released only by its owner.
+- **Verification evaluates the chain, not a line.** `_fw_rule_matches` was a
+  listing test: it could not see an earlier DROP, a jump into a dropping chain,
+  or that an ACCEPT sits behind one. `_fw_input_verdict` now walks INPUT in
+  rule order for one concrete packet - proto=tcp, dport, source, state=NEW -
+  following user chains (CSF `LOGDROPIN`, `ALLOWIN`, `DENYIN`) and the chain
+  policy. A protocol-unrestricted rule is UNVERIFIABLE rather than a pass, and
+  so is anything using `-m set`, `-m recent`, an unknown interface or a missing
+  chain. Both dump formats are read (`iptables -S` and `iptables-save`).
+- **Peer verification proves the peer can reach SSH.** Source was checked
+  independently of the port, so a source-only ACCEPT for unrelated traffic
+  counted as access. The source is now one dimension of the packet, evaluated
+  with the port.
+- **Both restore paths obey one contract.** The interactive `_fw_restore` now
+  validates the MANIFEST (rejecting unknown entries and a manifest without
+  `csf.conf`), refuses the whole restore unless every listed file is present
+  and non-empty and every backend has its restore binary, uses each backend's
+  own binary, restores `csf.conf` byte-verified, and never uses a fallback list
+  when a manifest exists but is invalid. After applying, each backend is
+  re-read through its own save binary and compared with the snapshot; a
+  difference or an unreadable table is reported, never assumed.
+- **One owner of the rollback.** The interactive path takes the same lock as
+  the watchdog; if it cannot, it stands down (`rc 3`) and reports that the
+  watchdog owns the rollback instead of restoring beside it. The result names
+  who restored and whether it completed.
+- **`csf.conf` is required in the snapshot.** It was copied only if it existed,
+  so a snapshot could silently omit the file the reload is built from. Missing,
+  empty, unreadable or non-CSF content now fails the snapshot, the copy is
+  compared with the original, and the MANIFEST is written atomically.
+
+### Added
+
+- **`tests/run.sh` - the complete suite, committed and reproducible.** One
+  command runs every firewall suite and every migrated regression suite,
+  returns non-zero if anything fails, and prints per-suite and total counts
+  plus every skipped test with its reason. The xtables binaries are stubs in a
+  throwaway sandbox, so no test can touch a live firewall and none runs
+  `csf -r`.
 
 - **Watchdog restore is manifest-driven.** `restore_rules()` used a hardcoded
   list that omitted `rules.legacy.v6`, so a legacy IPv6 table was never
