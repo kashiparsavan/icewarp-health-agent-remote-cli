@@ -7,6 +7,54 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+**Corrective pass on the CSF safety layer (`737e021`).** The first version
+looked like a rollback and was not one in the case that matters.
+
+- **The rollback was not independent of the session it protected.** Step 1-3
+  (`csf -r`, verify, restore) ran in one interactive process: if the reload
+  dropped SSH and the process died, the restore never ran. `_fw_watch_arm`
+  now starts a **standalone watchdog** *before* the firewall is touched, from
+  a snapshot that already exists. It is a transient unit via `systemd-run` -
+  own unit, own cgroup, reparented to PID 1 - so it survives the session;
+  `setsid`+`nohup` is the weaker fallback, and `watch.mode` records which was
+  used. It restores only if no confirmation arrives within
+  `CSF_ROLLBACK_TIMEOUT` (default 120 s); confirmation is a **token file**, so
+  it crosses the process boundary, and a token from an earlier run cannot
+  cancel a later one. `restored` makes it idempotent. A failed arm aborts the
+  whole action - a rollback that depends on this session is not a rollback.
+- **Verification searched the whole table, not INPUT.** `-S` dumps every
+  chain, so a `--dport 22` in OUTPUT or FORWARD satisfied the check - the exact
+  false positive that made it useless. `_fw_input_rules` asks for `-S INPUT`
+  (falling back to filtering the chain marker), and
+  `_fw_chain_allows_port` now requires the rule's own chain to be INPUT, the
+  verdict to be ACCEPT, and the port to appear as a destination port. A DROP
+  no longer counts as access. A missing tool or an unreadable chain is a
+  **failure**, never a silent pass.
+- **`rules.legacy.v4` was saved and never restored.** Restore now reads a
+  `MANIFEST`, and restores each file through the binary of *its own* backend
+  (`iptables-legacy-restore` for legacy, `iptables-restore` for nft) so no
+  nft syntax is ever written into a legacy table. A partial restore is
+  reported as partial with the file names, never as success.
+- **Snapshot completeness is enforced.** A backend that exists but cannot be
+  saved fails the snapshot; a backend with an empty dump is skipped rather
+  than saved (restoring an empty file would wipe it); every saved file is
+  checked for readable and non-empty; a partial snapshot directory is removed
+  so a later restore cannot mistake it for a complete one.
+- **Config writes are atomic and verified.** `_fw_atomic_write` writes a
+  sibling temp file, re-reads the value from it, then renames into place and
+  re-reads again. Any failure restores the original `csf.conf` and aborts
+  **before** `csf -r` runs.
+- **`csf.allow` is opt-in, not automatic.** It grants an address access to
+  *every* port, which is wider than a lockout guard needs, so it is now 
+  offered with that consequence spelled out and only on an explicit `y`.
+- **Peer detection refuses to guess.** Bracketed IPv6 (`[2001:db8::9]:54321`)
+  is unwrapped correctly; with two or more established SSH sessions the
+  function returns nothing instead of picking one, and the operator is asked.
+  Every candidate is validated with `_is_ip_addr` before it can reach a rule.
+- **Root cause re-stated honestly.** "`iptables-services` installed the
+  `ESTABLISHED` rule and CSF discarded it" is a **hypothesis**, not a finding:
+  the rules were never captured before the incident. The confirmed fact is
+  only that `TCP_IN` held 22 and the session still dropped.
 - **Configure CSF can no longer lock the administrator out.** Menu 15 was a
   config write followed by `csf -r`. `TCP_IN` contained `22` and SSH still
   dropped, because `csf -r` builds the tables from `csf.conf` and **replaces**

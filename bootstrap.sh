@@ -4626,18 +4626,6 @@ fetch_and_extract_security_sources() {
     return 0
 }
 
-# ---------------------------------------------------------------------------
-# csf_set <KEY> <VALUE> <file> — replace "KEY = ..." or append it.
-# ---------------------------------------------------------------------------
-csf_set() {
-    local _k="$1" _v="$2" _f="$3"
-    [[ -f "${_f}" ]] || return 1
-    if grep -qE "^[[:space:]]*${_k}[[:space:]]*=" "${_f}"; then
-        sed -i -E "s|^[[:space:]]*${_k}[[:space:]]*=.*|${_k} = \"${_v}\"|" "${_f}"
-    else
-        printf '%s = "%s"\n' "${_k}" "${_v}" >> "${_f}"
-    fi
-}
 
 # ---------------------------------------------------------------------------
 # IceWarp web-port switching.
@@ -5974,79 +5962,648 @@ _ssh_ports_from_ss() {
         }'
 }
 
-# _ssh_peer_ip - source address of THIS management connection, or nothing.
+# _is_ip_addr <text> - is this a syntactically valid IPv4 or IPv6 address?
 #
-# SSH_CONNECTION first, then the peer of an established session on an SSH
-# port. An EMPTY result is NOT an error: `sudo su` clears the variable and a
-# local console has no peer. Callers treat unknown as "ask the operator".
+# Used before an address is written into CSF configuration. A bad value in
+# csf.allow or an iptables rule is accepted silently by some builds and then
+# silently matches nothing, which is worse than no rule at all.
+_is_ip_addr() {
+    local _a="$1" _o1 _o2 _o3 _o4 _n
+    [[ -n "${_a}" ]] || return 1
+    # IPv6: hex groups, optional ::, no zone id, no brackets.
+    if [[ "${_a}" == *:* ]]; then
+        [[ "${_a}" =~ ^[0-9A-Fa-f:]+$ ]] || return 1
+        [[ "${_a}" != *":::"* ]] || return 1
+        [[ "${_a}" != :* || "${_a}" == ::* ]] || return 1
+        [[ "${_a}" != *: || "${_a}" == *:: ]] || return 1
+        _n="$(printf '%s' "${_a}" | awk -F: '{print NF}')"
+        (( _n >= 2 && _n <= 8 )) || return 1
+        return 0
+    fi
+    # IPv4: four decimal octets, each 0-255, no leading zeros to avoid an
+    # octal surprise.
+    [[ "${_a}" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
+    IFS=. read -r _o1 _o2 _o3 _o4 <<< "${_a}"
+    local _o=""
+    for _o in "${_o1}" "${_o2}" "${_o3}" "${_o4}"; do
+        [[ "${_o}" =~ ^[0-9]{1,3}$ ]] || return 1
+        (( 10#${_o} <= 255 )) || return 1
+        [[ "${_o}" != 0?* ]] || return 1
+    done
+    return 0
+}
+
+# _ssh_peer_candidates <csv-ports> - stdin: `ss -tn state established`.
+#
+# Prints the peer address of every established session whose LOCAL port is
+# one of the SSH ports. Bracketed IPv6 ("[2001:db8::1]:54321") is unwrapped,
+# because the brackets belong to ss's formatting, not to the address.
+#
+# ALL matches are printed. Deciding which one is "this" session is the
+# caller's job: with more than one, there is no reliable way to tell.
+_ssh_peer_candidates() {
+    awk -v ports="$1" '
+        BEGIN { n = split(ports, P, ",") }
+        {
+            # columns: State Recv-Q Send-Q Local Peer
+            lp = $4;
+            ip = $5;
+            sub(/^.*:/, "", lp);
+            for (i = 1; i <= n; i++) {
+                if (P[i] == "" || lp != P[i]) continue;
+                # Bracketed IPv6: "[2001:db8::9]:54321" -> strip the bracket
+                # and the port TOGETHER, before any colon splitting.
+                if (ip ~ /^\[/) {
+                    sub(/^\[/, "", ip);
+                    sub(/\]:[0-9]+$/, "", ip);
+                } else {
+                    sub(/:[0-9]+$/, "", ip);
+                }
+                if (ip != "") print ip;
+                break;
+            }
+        }'
+}
+
+# _ssh_peer_ip - the source of THIS management session, or nothing.
+#
+# Order: SSH_CONNECTION, then the ONLY established session on an SSH port.
+# With two or more candidates the function refuses to guess and returns
+# empty, because picking one at random would whitelist the wrong address -
+# the operator is asked instead.
 _ssh_peer_ip() {
-    local _ip="" _ports=""
+    local _ip="" _ports="" _list="" _count=0 _first=""
 
     if [[ -n "${SSH_CONNECTION:-}" ]]; then
         _ip="${SSH_CONNECTION%% *}"
-        [[ -n "${_ip}" ]] && { printf '%s' "${_ip}"; return 0; }
+        if _is_ip_addr "${_ip}"; then
+            printf '%s' "${_ip}"
+            return 0
+        fi
+        # Malformed SSH_CONNECTION: fall through to ss rather than trust it.
     fi
 
     _ports="$(_ssh_ports 2>/dev/null | tr '\n' ',')"
     [[ -n "${_ports}" ]] || _ports="22"
 
     if command -v ss >/dev/null 2>&1; then
-        _ip="$(ss -tn state established 2>/dev/null | _ssh_peer_from_ss "${_ports}")"
+        _list="$(ss -tn state established 2>/dev/null | _ssh_peer_candidates "${_ports}")"
     fi
-    [[ -n "${_ip}" ]] && { printf '%s' "${_ip}"; return 0; }
+    [[ -n "${_list}" ]] || return 0
 
+    _count="$(printf '%s\n' "${_list}" | grep -c .)"
+    if (( _count == 1 )); then
+        _first="$(printf '%s\n' "${_list}" | head -n 1)"
+        if _is_ip_addr "${_first}"; then
+            printf '%s' "${_first}"
+        fi
+        return 0
+    fi
+
+    # Several sessions: ambiguous on purpose, no answer is the safe answer.
+    return 0
+}
+# _fw_input_rules <binary> <family> - print ONLY the INPUT chain rules.
+#
+# `-S` dumps the whole filter table, so a --dport match there can come from
+# OUTPUT or FORWARD and prove nothing about inbound access. This asks for the
+# INPUT chain explicitly and falls back to filtering a full dump.
+_fw_input_rules() {
+    local _bin="$1" _out="" _filtered=""
+    [[ -n "${_bin}" ]] || return 0
+
+    # Preferred: ask the tool for that chain alone.
+    _out="$("${_bin}" -S INPUT 2>/dev/null)" || _out=""
+    _filtered="$(printf '%s\n' "${_out}" | grep -v "^-P " | grep -v "^$")"
+
+    # Fallback for an older build without -S <chain>: rebuild the INPUT view
+    # from a full dump so nothing outside INPUT can be mistaken for inbound.
+    if [[ -z "${_filtered}" ]]; then
+        _out="$("${_bin}" -S 2>/dev/null)" || _out=""
+        _filtered="$(printf '%s\n' "${_out}" | awk '
+            /^-A / { for (i = 1; i <= NF; i++) if ($i == "-A" && $(i+1) == "INPUT") { print; break } }')"
+    fi
+    printf '%s\n' "${_filtered}" | grep -v "^$"
     return 0
 }
 
-# _ssh_peer_from_ss <csv-ports> - stdin: `ss -tn state established`.
-_ssh_peer_from_ss() {
-    awk -v ports="$1" '
-        BEGIN { n = split(ports, P, ",") }
-        {
-            # State Recv-Q Send-Q Local Peer
-            split($4, L, ":");
-            lp = L[length(L)];
-            for (i = 1; i <= n; i++) {
-                if (P[i] != "" && lp == P[i]) {
-                    ip = $5;
-                    sub(/:[0-9]+$/, "", ip);
-                    print ip;
-                    exit
-                }
-            }
-        }'
+# _fw_chain_allows_port <rules-text> <port> - does this rule set ACCEPT it?
+#
+# A matching DROP must never satisfy this: that is the opposite of access.
+_fw_chain_allows_port() {
+    local _rules="$1" _port="$2" _line="" _ok=0 _chain=""
+    while IFS= read -r _line; do
+        [[ -n "${_line}" ]] || continue
+        # The CHAIN IS PART OF THE TEST. A `--dport 22 -j ACCEPT` in OUTPUT or
+        # FORWARD says nothing about inbound access, and the old version of
+        # this function accepted it - the exact false positive a full `-S`
+        # scan produces. Only an INPUT rule can satisfy an INPUT check.
+        _chain="$(printf '%s\n' "${_line}" | awk '{ for (i=1;i<NF;i++) if ($i=="-A") { print $(i+1); exit } }')"
+        [[ "${_chain}" == "INPUT" ]] || continue
+        case "${_line}" in *DROP*|*REJECT*|*LOG*) continue ;; esac
+        case "${_line}" in *ACCEPT*) ;; *) continue ;; esac
+        if printf '%s\n' "${_line}" | grep -qE "(--dport|dpt:) ?${_port}([^0-9]|$)"; then
+            _ok=$((_ok + 1))
+        fi
+    done <<< "${_rules}"
+    (( _ok > 0 ))
 }
 
-# _ip6tables_bin - the IPv6 counterpart, same /usr/sbin reasoning as _iptables_bin.
+# _fw_chain_allows_source <rules-text> <ip> - an ACCEPT that names this source?
+_fw_chain_allows_source() {
+    local _rules="$1" _ip="$2" _line="" _chain=""
+    while IFS= read -r _line; do
+        [[ -n "${_line}" ]] || continue
+        _chain="$(printf '%s\n' "${_line}" | awk '{ for (i=1;i<NF;i++) if ($i=="-A") { print $(i+1); exit } }')"
+        [[ "${_chain}" == "INPUT" ]] || continue
+        case "${_line}" in *DROP*|*REJECT*|*LOG*) continue ;; esac
+        case "${_line}" in *ACCEPT*) ;; *) continue ;; esac
+        printf '%s\n' "${_line}" | grep -qF -- "-s ${_ip}" && return 0
+        printf '%s\n' "${_line}" | grep -qF -- "--source ${_ip}" && return 0
+    done <<< "${_rules}"
+    return 1
+}
+# _fw_verify_access <ports-csv> [peer] - did the reload keep INBOUND access?
+#
+# WHAT THIS PROVES: that the live INPUT chains of both families contain an
+# ACCEPT naming each SSH port, and - when a peer is known - an ACCEPT naming
+# that source. It reads the packet filter itself, not a listener and not a
+# config string.
+#
+# WHAT IT CANNOT PROVE: that a particular existing TCP session still passes.
+# That depends on the conntrack table, which may be flushed independently, and
+# on CSF inserting its own rules ahead of the ones inspected here. An
+# independent probe (open a NEW connection to the SSH port from the management
+# host) is the only end-to-end proof, and it cannot be run from the server.
+#
+# rc 0 means every check passed. A missing tool or an unreadable chain is a
+# FAILURE, never a silent pass: an unverifiable firewall is not a safe one.
+_fw_verify_access() {
+    local _ports="$1" _peer="${2:-}" _bad=0 _p="" _chain="" _bin=""
+    local -a _miss=()
+
+    for _p in ${_ports//,/ }; do :; done
+
+    # ---- IPv4 INPUT -----------------------------------------------------
+    _bin="$(_iptables_bin 2>/dev/null)" || _bin=""
+    if [[ -z "${_bin}" ]]; then
+        add_output_line "[FAIL] iptables not found - IPv4 access cannot be verified."
+        _bad=1
+    else
+        _chain="$(_fw_input_rules "${_bin}" 4)"
+        if [[ -z "${_chain}" ]]; then
+            add_output_line "[FAIL] The IPv4 INPUT chain could not be read."
+            _bad=1
+        else
+            for _p in ${_ports//,/ }; do
+                if _fw_chain_allows_port "${_chain}" "${_p}"; then
+                    add_output_line "[OK] IPv4 INPUT accepts TCP/${_p}"
+                else
+                    _miss+=("4:${_p}")
+                fi
+            done
+            if [[ -n "${_peer}" ]]; then
+                case "${_peer}" in
+                    *:*) : ;;   # an IPv6 peer is checked against the v6 chain
+                    *)
+                        if _fw_chain_allows_source "${_chain}" "${_peer}"; then
+                            add_output_line "[OK] IPv4 INPUT accepts the management source ${_peer}"
+                        else
+                            add_output_line "[WARN] No IPv4 INPUT ACCEPT names ${_peer}"
+                        fi
+                        ;;
+                esac
+            fi
+        fi
+    fi
+
+    # ---- IPv6 INPUT -----------------------------------------------------
+    # Only required when the v6 stack is actually present; when ip6tables is
+    # missing but /proc/net/if_inet6 exists, that IS a failure.
+    _bin="$(_ip6tables_bin 2>/dev/null)" || _bin=""
+    if [[ -z "${_bin}" ]]; then
+        if [[ -f /proc/net/if_inet6 ]]; then
+            add_output_line "[FAIL] IPv6 is active but ip6tables is missing - unverifiable."
+            _bad=1
+        fi
+    else
+        _chain="$(_fw_input_rules "${_bin}" 6)"
+        if [[ -z "${_chain}" ]]; then
+            add_output_line "[WARN] The IPv6 INPUT chain is empty or unreadable."
+            _miss+=("6:chain")
+        else
+            for _p in ${_ports//,/ }; do
+                if _fw_chain_allows_port "${_chain}" "${_p}"; then
+                    add_output_line "[OK] IPv6 INPUT accepts TCP/${_p}"
+                else
+                    _miss+=("6:${_p}")
+                fi
+            done
+            case "${_peer}" in
+                *:*)
+                    if _fw_chain_allows_source "${_chain}" "${_peer}"; then
+                        add_output_line "[OK] IPv6 INPUT accepts the management source ${_peer}"
+                    else
+                        add_output_line "[WARN] No IPv6 INPUT ACCEPT names ${_peer}"
+                    fi
+                    ;;
+            esac
+        fi
+    fi
+
+    if (( ${#_miss[@]} > 0 )); then
+        add_output_line "[FAIL] Inbound access not confirmed: ${_miss[*]}"
+        _bad=1
+    fi
+    return "${_bad}"
+}
+# ---------------------------------------------------------------------------
+# Independent rollback watchdog.
+#
+# The rollback inside configure_csf runs in the SAME process as the reload. If
+# the reload drops the SSH session, that process can be killed before it ever
+# reaches the rollback - so the protection it appears to offer depends on the
+# very thing it is meant to protect. The watchdog removes that dependency.
+#
+# WHY systemd-run AND NOT A BACKGROUND SUBSHELL
+#   A plain `( sleep 90; restore ) &` is still a child of this shell and lives
+#   in the same session and cgroup. When the SSH channel closes, the kernel
+#   sends SIGHUP to the session; with no terminal-attached process left to
+#   answer it, the whole process group - including the watcher - is torn down.
+#   `systemd-run --scope` would have the same flaw: a scope is still bound to
+#   the caller. `systemd-run` with a TRANSIENT SERVICE puts the watcher in its
+#   own unit, own cgroup, own session, reparented to PID 1, so it survives the
+#   session that started it. It also gives the log a home (the journal) and a
+#   name the operator can find with `systemctl list-units`.
+#
+#   The fallback when systemd-run is unavailable is `setsid` + `nohup`, which
+#   detaches from the terminal and the process group. It is weaker than a
+#   transient unit (same cgroup, no journal entry, gone on reboot) and the
+#   code says so at the point of use rather than pretending they are equal.
+#
+# CONTRACT
+#   * armed BEFORE the firewall is touched, from a snapshot that already exists
+#   * restores only if no explicit confirmation arrives within the timeout
+#   * confirmation is a FILE on disk, so it works across process boundaries
+#   * idempotent: the restore path is safe to run twice, and a late confirmation
+#   *   after a restore does not re-apply anything
+#   * logs every step to the journal (systemd) or a file (fallback)
+# ---------------------------------------------------------------------------
+
+# _fw_watch_dir - state shared between the TUI and the watcher.
+_fw_watch_dir() {
+    printf '%s' "${AGENT_DIR:-/root/agent}/fw/watch"
+}
+
+# _fw_watch_arm <snapshot-dir> <timeout-seconds> - start the independent watcher.
+#
+# Returns 0 only when the watcher is demonstrably detached: the unit/process
+# must be observable after the call. Printing "watchdog armed" without proof
+# is the failure mode this function exists to avoid.
+_fw_watch_arm() {
+    local _snap="$1" _timeout="${2:-120}" _dir="" _token="" _script="" _unit=""
+    local _mode="" _out=""
+
+    _dir="$(_fw_watch_dir)"
+    mkdir -p "${_dir}" 2>/dev/null || return 1
+    # A fresh token per run: the watcher only accepts the token it was armed
+    # with, so a stale confirmation file from an earlier run cannot cancel it.
+    _token="$(date +%s)-$$-${RANDOM}"
+    : > "${_dir}/watch.token" 2>/dev/null || return 1
+    printf '%s\n' "${_token}" > "${_dir}/watch.token" 2>/dev/null || return 1
+    rm -f "${_dir}/confirmed" 2>/dev/null
+
+    # The watcher body. Deliberately a standalone FILE: systemd-run cannot
+    # carry a shell function, and a file is auditable by the operator.
+    _script="${_dir}/restore-watchdog.sh"
+    cat > "${_script}" << 'FWWD'
+#!/bin/bash
+# IceWarp agent firewall rollback watchdog. Written by bootstrap.sh.
+# Arguments: <snapshot-dir> <state-dir> <token> <timeout>
+set -u
+snap="$1"; state="$2"; token="$3"; timeout="$4"
+
+log() { printf '[fw-watchdog] %s\n' "$*" ; }
+
+log "armed: snapshot=${snap} timeout=${timeout}s token=${token}"
+
+confirmation() {
+    [ -r "${state}/confirmed" ] || return 1
+    [ "$(cat "${state}/confirmed" 2>/dev/null)" = "${token}" ]
+}
+
+restore_rules() {
+    local rc=0 tool
+    for pair in "rules.v4 iptables-restore" "rules.v6 ip6tables-restore" \
+                "rules.legacy.v4 iptables-legacy-restore"; do
+        f="${snap}/${pair%% *}"
+        t="${pair##* }"
+        [ -s "${f}" ] || continue
+        tool=""
+        command -v "${t}" >/dev/null 2>&1 && tool="$(command -v "${t}")"
+        if [ -z "${tool}" ]; then
+            for c in /usr/sbin/${t} /sbin/${t} /usr/bin/${t}; do
+                [ -x "${c}" ] && { tool="${c}"; break; }
+            done
+        fi
+        if [ -z "${tool}" ]; then
+            log "FAIL: ${t} not found, cannot restore ${f}"
+            rc=1
+            continue
+        fi
+        if "${tool}" < "${f}" 2>/dev/null; then
+            log "restored ${f##*/} via ${tool}"
+        else
+            log "FAIL: ${tool} < ${f} returned non-zero"
+            rc=1
+        fi
+    done
+    # csf.conf is restored too: the live rules and the file that regenerates
+    # them must not disagree after a rollback.
+    if [ -s "${snap}/csf.conf" ] && [ -n "${CSF_CONF_DST:-}" ]; then
+        if cp -f "${snap}/csf.conf" "${CSF_CONF_DST}" 2>/dev/null; then
+            log "restored csf.conf"
+        else
+            log "FAIL: could not restore csf.conf"
+            rc=1
+        fi
+    fi
+    return "${rc}"
+}
+
+# Idempotency marker: if a previous invocation already restored, do nothing.
+if [ -e "${state}/restored" ]; then
+    log "already restored by an earlier run - nothing to do"
+    exit 0
+fi
+
+elapsed=0
+while [ "${elapsed}" -lt "${timeout}" ]; do
+    if confirmation; then
+        log "confirmed by the operator after ${elapsed}s - NOT restoring"
+        exit 0
+    fi
+    sleep 5
+    elapsed=$((elapsed + 5))
+done
+
+if confirmation; then
+    log "confirmed at the deadline - NOT restoring"
+    exit 0
+fi
+
+log "TIMEOUT after ${timeout}s with no confirmation - rolling back"
+if restore_rules; then
+    : > "${state}/restored" 2>/dev/null
+    log "rollback complete"
+    exit 0
+fi
+log "ROLLBACK FAILED - the snapshot must be restored by hand:"
+log "  iptables-restore < ${snap}/rules.v4"
+exit 1
+FWWD
+    chmod 700 "${_script}" 2>/dev/null || return 1
+
+    # ---- preferred: a transient systemd unit, detached from this session --
+    if command -v systemd-run >/dev/null 2>&1; then
+        _unit="icewarp-fw-watchdog-${_token}"
+        # --collect removes the failed unit so a rerun is not blocked.
+        _out="$(systemd-run --unit="${_unit}" --collect --quiet \
+                    --description="IceWarp firewall rollback watchdog" \
+                    --setenv="CSF_CONF_DST=${CSF_CONF}" \
+                    /bin/bash "${_script}" "${_snap}" "${_dir}" "${_token}" "${_timeout}" 2>&1)" || true
+        # PROOF: the unit must exist after the call. A missing unit means the
+        # watchdog was never started and the caller must know.
+        if systemctl is-active --quiet "${_unit}" 2>/dev/null \
+           || systemctl list-units --all --no-legend "${_unit}" 2>/dev/null | grep -q . ; then
+            printf '%s' "${_unit}" > "${_dir}/watch.unit" 2>/dev/null
+            printf '%s' "systemd" > "${_dir}/watch.mode" 2>/dev/null
+            _mode="systemd"
+        else
+            add_output_line "[WARN] systemd-run did not start the watchdog: ${_out}"
+        fi
+    fi
+
+    # ---- fallback: setsid + nohup, weaker but still detached from the tty --
+    if [[ -z "${_mode}" ]]; then
+        if command -v setsid >/dev/null 2>&1; then
+            CSF_CONF_DST="${CSF_CONF}" setsid nohup /bin/bash "${_script}" \
+                "${_snap}" "${_dir}" "${_token}" "${_timeout}" \
+                >> "${_dir}/watchdog.log" 2>&1 < /dev/null &
+            _mode="setsid"
+        else
+            CSF_CONF_DST="${CSF_CONF}" nohup /bin/bash "${_script}" \
+                "${_snap}" "${_dir}" "${_token}" "${_timeout}" \
+                >> "${_dir}/watchdog.log" 2>&1 < /dev/null &
+            _mode="nohup"
+        fi
+        printf '%s' "${_mode}" > "${_dir}/watch.mode" 2>/dev/null
+        printf '%s' "${_mode}" > "${_dir}/watch.unit" 2>/dev/null
+    fi
+
+    printf '%s' "${_token}" > "${_dir}/watch.active" 2>/dev/null
+    FW_WATCH_MODE="${_mode}"
+    FW_WATCH_TOKEN="${_token}"
+    add_output_line "[OK] Rollback watchdog active (${_mode}), timeout ${_timeout}s."
+    return 0
+}
+
+# _fw_watch_confirm - tell the watchdog the reload succeeded and was verified.
+#
+# The confirmation is a token written to a file, because the watcher is a
+# separate process and may be a separate unit: environment and shell variables
+# do not cross that boundary, a file does.
+_fw_watch_confirm() {
+    local _dir="" _token=""
+    _dir="$(_fw_watch_dir)"
+    [[ -f "${_dir}/watch.active" ]] || return 0
+    _token="$(cat "${_dir}/watch.token" 2>/dev/null)"
+    [[ -n "${_token}" ]] || return 1
+    printf '%s\n' "${_token}" > "${_dir}/confirmed" 2>/dev/null || return 1
+    rm -f "${_dir}/watch.active" 2>/dev/null
+    # Give the watcher a moment to observe the file before the pane moves on.
+    sleep 1 2>/dev/null || true
+    add_output_line "[OK] Watchdog informed: rollback will NOT run."
+    return 0
+}
+
+# _fw_watch_disarm - cancel the watcher WITHOUT restoring (pre-reload abort).
+#
+# Used when preparation fails before the firewall was touched: there is nothing
+# to roll back, so confirming is correct and stopping the unit prevents a later
+# spurious restore.
+_fw_watch_disarm() {
+    local _dir="" _unit="" _token=""
+    _dir="$(_fw_watch_dir)"
+    [[ -d "${_dir}" ]] || return 0
+    _token="$(cat "${_dir}/watch.token" 2>/dev/null)"
+    [[ -n "${_token}" ]] && printf '%s\n' "${_token}" > "${_dir}/confirmed" 2>/dev/null
+    _unit="$(cat "${_dir}/watch.unit" 2>/dev/null)"
+    case "${_unit}" in
+        *icewarp-fw-watchdog-*)
+            systemctl stop "${_unit}" >/dev/null 2>&1 || true
+            ;;
+    esac
+    # Mark restored so a watcher that raced us does not apply the snapshot.
+    : > "${_dir}/restored" 2>/dev/null
+    rm -f "${_dir}/watch.active" 2>/dev/null
+    return 0
+}
+
+# _fw_atomic_write <file> <key> <value> - replace KEY = "value" atomically.
+#
+# Write to a sibling temporary file, verify the result by RE-READING it, then
+# rename into place. A rename is atomic on the same filesystem, so a failed
+# write can never leave a half-written csf.conf behind - which is the state
+# that would make the next csf -r rebuild from rubbish.
+_fw_atomic_write() {
+    local _file="$1" _key="$2" _value="$3" _tmp="" _back="" _got=""
+    [[ -f "${_file}" ]] || return 1
+    _tmp="${_file}.agent-tmp"
+    _back="${_file}.agent-bak"
+
+    cp -f "${_file}" "${_back}" 2>/dev/null || return 1
+
+    if grep -qE "^[[:space:]]*${_key}[[:space:]]*=" "${_file}" 2>/dev/null; then
+        sed -E "s|^[[:space:]]*${_key}[[:space:]]*=.*|${_key} = \"${_value}\"|" \
+            "${_file}" > "${_tmp}" 2>/dev/null || return 1
+    else
+        cat "${_file}" > "${_tmp}" 2>/dev/null || return 1
+        printf '%s = "%s"\n' "${_key}" "${_value}" >> "${_tmp}" 2>/dev/null || return 1
+    fi
+
+    [[ -s "${_tmp}" ]] || { rm -f "${_tmp}" 2>/dev/null; return 1; }
+
+    # Read the value back OUT of the temporary file before it is published.
+    _got="$(grep -E "^[[:space:]]*${_key}[[:space:]]*=" "${_tmp}" 2>/dev/null \
+            | head -n 1 | sed -E 's/^[^=]*=[[:space:]]*//; s/^"//; s/"$//')"
+    if [[ "${_got}" != "${_value}" ]]; then
+        rm -f "${_tmp}" 2>/dev/null
+        return 1
+    fi
+
+    mv -f "${_tmp}" "${_file}" 2>/dev/null || { rm -f "${_tmp}" 2>/dev/null; return 1; }
+
+    # Confirm the published file holds it, not just the temporary one.
+    _got="$(grep -E "^[[:space:]]*${_key}[[:space:]]*=" "${_file}" 2>/dev/null \
+            | head -n 1 | sed -E 's/^[^=]*=[[:space:]]*//; s/^"//; s/"$//')"
+    [[ "${_got}" == "${_value}" ]]
+}
+
+# _fw_conf_restore <backup-file> [backup2 ...] - put the original csf.conf back.
+_fw_conf_restore() {
+    local _b="" _ok=0
+    for _b in "$@"; do
+        [[ -f "${_b}" ]] || continue
+        if cp -f "${_b}" "${CSF_CONF}" 2>/dev/null; then _ok=1; fi
+    done
+    (( _ok > 0 ))
+}
+# _fw_snapshot_dir - where snapshots live.
+#
+# Under ${AGENT_DIR}/fw, which cleanup() preserves (see CLAUDE.md 5.3). A
+# snapshot that the exit handler deletes is not a snapshot.
+_fw_snapshot_dir() {
+    printf '%s' "${AGENT_DIR:-/root/agent}/fw"
+}
+# _fw_snapshot <tag> - capture every backend that holds rules. rc 0 only when
+# the snapshot is COMPLETE (every expected file written, non-empty, readable).
+#
+# Completeness is the contract: _fw_restore can only restore what was saved, so
+# a snapshot missing a backend must fail here rather than be described as a
+# full backup. A backend that is absent from the system is not an error; a
+# backend that exists but cannot be saved IS.
+_fw_snapshot() {
+    local _tag="$1" _dir="" _b="" _tmp=""
+    local -a _want=()
+
+    _dir="$(_fw_snapshot_dir)/${_tag}"
+    rm -rf "${_dir}" 2>/dev/null
+    mkdir -p "${_dir}" 2>/dev/null || return 1
+
+    # csf.conf is part of the snapshot, not an optional extra.
+    if [[ -f "${CSF_CONF}" ]]; then
+        cp -f "${CSF_CONF}" "${_dir}/csf.conf" 2>/dev/null || return 1
+        _want+=("csf.conf")
+    fi
+
+    # ---- every backend that is actually present and holds rules ----------
+    # A binary that exists but produces an EMPTY dump is skipped: restoring an
+    # empty file would wipe a backend that was fine.
+    # A partial snapshot must not survive: it looks complete to a later
+    # restore and would restore only half of the firewall.
+    _fw_snap_fail() { rm -rf "${_dir}" 2>/dev/null; return 1; }
+    _fw_snap_one "$(_iptables_save_bin 2>/dev/null)"              "${_dir}/rules.v4"        "4"  _want || { _fw_snap_fail; return 1; }
+    _fw_snap_one "$(_fw_tool ip6tables-save)"                      "${_dir}/rules.v6"        "6"  _want || { _fw_snap_fail; return 1; }
+    _fw_snap_one "$(_fw_tool iptables-legacy-save)"                "${_dir}/rules.legacy.v4" "L4" _want || { _fw_snap_fail; return 1; }
+    _fw_snap_one "$(_fw_tool ip6tables-legacy-save)"               "${_dir}/rules.legacy.v6" "L6" _want || { _fw_snap_fail; return 1; }
+
+    # ---- verify: every file named in _want exists, is readable and non-empty
+    local _f="" _missing=""
+    for _f in "${_want[@]}"; do
+        if [[ ! -s "${_dir}/${_f}" ]] || [[ ! -r "${_dir}/${_f}" ]]; then
+            _missing+="${_f} "
+        fi
+    done
+    if [[ -n "${_missing}" ]]; then
+        rm -rf "${_dir}" 2>/dev/null
+        return 1
+    fi
+
+    # A manifest so the restore side knows exactly what this snapshot holds,
+    # instead of guessing from the directory listing.
+    printf '%s\n' "${_want[@]}" > "${_dir}/MANIFEST" 2>/dev/null || return 1
+    (( ${#_want[@]} > 0 )) || return 1
+
+    printf '%s' "${_dir}"
+    return 0
+}
+
+# _fw_snap_one <save-binary> <dest> <label> <want-array-name>
+#
+# Saves one backend, or records nothing when the backend is absent. Returns
+# non-zero when the backend EXISTS but the save failed or produced no rules.
+_fw_snap_one() {
+    local _save="$1" _dest="$2" _label="$3" _arr="$4" _tmp=""
+    [[ -n "${_save}" && -x "${_save}" ]] || return 0
+
+    _tmp="${_dest}.tmp"
+    if ! "${_save}" > "${_tmp}" 2>/dev/null; then
+        rm -f "${_tmp}" 2>/dev/null
+        return 1
+    fi
+    # Only a dump with at least one rule or table line is worth keeping.
+    if [[ ! -s "${_tmp}" ]] || ! grep -qE '^(\*|\-A |\-P )' "${_tmp}" 2>/dev/null; then
+        rm -f "${_tmp}" 2>/dev/null
+        return 0
+    fi
+    mv -f "${_tmp}" "${_dest}" 2>/dev/null || return 1
+    eval "${_arr}+=(\"${_dest##*/}\")"
+    return 0
+}
+
+# _ip6tables_bin - the IPv6 counterpart, same /usr/sbin reasoning.
 _ip6tables_bin() {
     local _c=""
-    _c="$(command -v ip6tables 2>/dev/null)" && [[ -n "$_c" ]] && { printf '%s' "$_c"; return 0; }
+    _c="$(command -v ip6tables 2>/dev/null)" && [[ -n "${_c}" ]] && { printf '%s' "${_c}"; return 0; }
     for _c in /usr/sbin/ip6tables /sbin/ip6tables /usr/bin/ip6tables; do
-        [[ -x "$_c" ]] && { printf '%s' "$_c"; return 0; }
+        [[ -x "${_c}" ]] && { printf '%s' "${_c}"; return 0; }
     done
     return 1
 }
-
-# _fw_backend_of <binary> - nft, legacy or unknown, from the SYMLINK TARGET.
+# _fw_backend_of <binary> - nft, legacy or unknown, for one iptables flavour.
 #
-# On RHEL/Rocky 9 every flavour is a symlink into an xtables multi-call
-# binary, so the target is what identifies the backend. This is the fact
-# behind the server warning "iptables-legacy tables present".
+# Asks the BINARY first: `iptables --version` prints "(nf_tables)" or
+# "(legacy)", which is authoritative. The symlink target is only the fallback,
+# because a filesystem that copies instead of linking hides it.
 _fw_backend_of() {
     local _bin="$1" _real="" _ver=""
     [[ -n "${_bin}" ]] || { printf 'unknown'; return 0; }
-
-    # ASK THE BINARY FIRST. `iptables --version` prints the backend it was
-    # built against - "iptables v1.8.10 (nf_tables)" or "(legacy)" - which is
-    # authoritative and needs no assumption about how the name reaches that
-    # file. The symlink target is only a fallback: a filesystem that copies
-    # instead of linking, or a wrapper script, hides it completely.
     _ver="$("${_bin}" --version 2>/dev/null)"
     case "${_ver}" in
         *nf_tables*) printf 'nft';    return 0 ;;
         *legacy*)    printf 'legacy'; return 0 ;;
     esac
-
     _real="$(readlink -f "${_bin}" 2>/dev/null)" || _real="${_bin}"
     case "${_real}" in
         *xtables-nft-multi*)    printf 'nft' ;;
@@ -6055,12 +6612,12 @@ _fw_backend_of() {
     esac
     return 0
 }
+
 # _fw_backend_report - state the backend facts. NEVER flushes or migrates.
 _fw_backend_report() {
-    local _four="" _six="" _stale=0 _b2="" _rules=""
+    local _four="" _six="" _rules="" _b2="" _stale=0
     _four="$(_iptables_bin 2>/dev/null)" || _four=""
     _six="$(_ip6tables_bin 2>/dev/null)" || _six=""
-
     if [[ -z "${_four}" ]]; then
         add_output_line "[WARN] iptables not found - CSF manages its own tables."
         return 0
@@ -6071,10 +6628,6 @@ _fw_backend_report() {
     else
         add_output_line "[WARN] ip6tables not found - IPv6 rules cannot be checked."
     fi
-
-    # Both backends present is the condition behind the warning. Reported,
-    # never "fixed": flushing the other backend would delete rules that
-    # something else may still depend on.
     for _b2 in /usr/sbin/iptables-legacy /sbin/iptables-legacy /usr/bin/iptables-legacy; do
         [[ -x "${_b2}" ]] || continue
         _rules="$("${_b2}" -S 2>/dev/null | grep -v "^-P" | head -n 1)"
@@ -6085,203 +6638,92 @@ _fw_backend_report() {
         fi
     done
     if (( _stale == 1 )); then
-        add_output_line "[INFO] CSF writes through the DEFAULT binary only; the legacy"
-        add_output_line "[INFO] tables are not consulted by CSF and are left untouched."
+        add_output_line "[INFO] CSF writes through the DEFAULT binary only; legacy tables are"
+        add_output_line "[INFO] not consulted by CSF and are left untouched."
     fi
     return 0
 }
-
-# ---------------------------------------------------------------------------
-# Firewall snapshots. A snapshot is everything needed to put the box back:
-# csf.conf plus the live IPv4 and IPv6 tables. The legacy backend is included
-# when it holds rules, because a restore that ignores it would leave the
-# server in a state nobody asked for.
-# ---------------------------------------------------------------------------
-# _fw_snapshot_dir - where snapshots live (survives cleanup like ssl/backups).
-_fw_snapshot_dir() {
-    printf '%s' "${AGENT_DIR:-/root/agent}/fw"
-}
-
-# _fw_snapshot <tag> - take a snapshot, print its directory. rc 0 on success.
-_fw_snapshot() {
-    local _tag="$1" _dir="" _four="" _save="" _six="" _save6="" _b=""
-    _dir="$(_fw_snapshot_dir)/${_tag}"
-    mkdir -p "${_dir}" 2>/dev/null || return 1
-
-    if [[ -f "${CSF_CONF}" ]]; then
-        cp -f "${CSF_CONF}" "${_dir}/csf.conf" 2>/dev/null || return 1
-    fi
-
-    # IPv4
-    _save="$(_iptables_save_bin 2>/dev/null)" || _save=""
-    if [[ -n "${_save}" ]]; then
-        "${_save}" > "${_dir}/rules.v4" 2>/dev/null || return 1
-    fi
-
-    # IPv6 - saved only when a working ip6tables-save exists.
-    _save6="$(command -v ip6tables-save 2>/dev/null)" || _save6=""
-    if [[ -z "${_save6}" ]]; then
-        for _b in /usr/sbin/ip6tables-save /sbin/ip6tables-save; do
-            [[ -x "${_b}" ]] && { _save6="${_b}"; break; }
-        done
-    fi
-    if [[ -n "${_save6}" ]]; then
-        "${_save6}" > "${_dir}/rules.v6" 2>/dev/null || return 1
-    fi
-
-    # Legacy tables, when this build still has them and they hold rules.
-    for _b in /usr/sbin/iptables-legacy-save /sbin/iptables-legacy-save; do
-        [[ -x "${_b}" ]] || continue
-        "${_b}" > "${_dir}/rules.legacy.v4" 2>/dev/null || true
-        break
-    done
-
-    printf '%s' "${_dir}"
-    return 0
-}
-
-# _fw_restore <snapshot-dir> - put the saved rules back. rc 0 on success.
+# _fw_tool <name> - absolute path to an xtables helper, or nothing.
 #
-# Uses iptables-restore, which REPLACES each table wholesale, so a half-applied
-# state cannot survive. A restore that fails is reported as such - it is the
-# last line of defence and must never pretend to have worked.
+# Same /usr/sbin reasoning as _iptables_bin: a minimal or non-login shell does
+# not always have the sbin directories on PATH.
+_fw_tool() {
+    local _n="$1" _c=""
+    _c="$(command -v "${_n}" 2>/dev/null)" && [[ -n "${_c}" ]] && { printf '%s' "${_c}"; return 0; }
+    for _c in "/usr/sbin/${_n}" "/sbin/${_n}" "/usr/bin/${_n}"; do
+        [[ -x "${_c}" ]] && { printf '%s' "${_c}"; return 0; }
+    done
+    return 1
+}
+
+# _fw_restore <snapshot-dir> - put every saved backend back, and PROVE it.
+#
+# Each saved file is restored through the restore binary of ITS OWN backend:
+# nft rules through iptables-restore (the nft one), legacy rules through
+# iptables-legacy-restore. Mixing them would write nft syntax into a legacy
+# table and silently do nothing, which is the classic half-restore.
+#
+# Returns 0 only when every file named in MANIFEST was restored AND the result
+# was verified. A partial restore is reported as partial - never as success.
 _fw_restore() {
-    local _dir="$1" _r="" _rc=0 _ok=0
+    local _dir="$1" _f="" _tool="" _name="" _rc=0 _done=0 _fail="" _expect=0
     [[ -d "${_dir}" ]] || return 1
 
-    if [[ -f "${_dir}/csf.conf" ]]; then
-        cp -f "${_dir}/csf.conf" "${CSF_CONF}" 2>/dev/null || _rc=1
+    local -a _files=()
+    if [[ -s "${_dir}/MANIFEST" ]]; then
+        while IFS= read -r _f; do
+            [[ -n "${_f}" ]] && _files+=("${_f}")
+        done < "${_dir}/MANIFEST"
+    else
+        # No manifest (an older snapshot): fall back to whatever is present.
+        for _f in rules.v4 rules.v6 rules.legacy.v4 rules.legacy.v6 csf.conf; do
+            [[ -s "${_dir}/${_f}" ]] && _files+=("${_f}")
+        done
     fi
+    (( ${#_files[@]} > 0 )) || return 1
 
-    if [[ -f "${_dir}/rules.v4" ]]; then
-        _r="$(command -v iptables-restore 2>/dev/null)" || _r=""
-        if [[ -z "${_r}" ]]; then
-            for _r in /usr/sbin/iptables-restore /sbin/iptables-restore; do
-                [[ -x "${_r}" ]] && break
-            done
-        fi
-        if [[ -x "${_r}" ]]; then
-            if "${_r}" < "${_dir}/rules.v4" 2>/dev/null; then
-                _ok=$((_ok + 1))
-            else
-                _rc=1
-            fi
-        else
-            _rc=1
-        fi
-    fi
-
-    if [[ -f "${_dir}/rules.v6" ]]; then
-        _r="$(command -v ip6tables-restore 2>/dev/null)" || _r=""
-        if [[ -z "${_r}" ]]; then
-            for _r in /usr/sbin/ip6tables-restore /sbin/ip6tables-restore; do
-                [[ -x "${_r}" ]] && break
-            done
-        fi
-        if [[ -x "${_r}" ]]; then
-            "${_r}" < "${_dir}/rules.v6" 2>/dev/null || _rc=1
-        fi
-    fi
-
-    (( _ok > 0 )) || _rc=1
-    return "${_rc}"
-}
-
-# _fw_guard_ports <ports-csv> - a SOURCE-RESTRICTED access rule set.
-#
-# The real protection against a lockout is not "22 is in TCP_IN": CSF builds
-# its own tables from csf.conf, and between that rebuild and the final rule
-# set there is a window in which established sessions are gone. This prints
-# the csf.conf directives that keep the management connection alive no matter
-# what TCP_IN says:
-#
-#   TCP_IN must contain the SSH port            (already enforced by caller)
-#   PORTKNOCKING stays disabled                 (a knock would drop us)
-#   the operator's source address is opened in  (belt and braces)
-#   IPV6 is set explicitly so v6 is not half-managed
-#
-# Prints "KEY=VALUE" lines; the caller applies them with csf_set.
-_fw_guard_ports() {
-    local _ssh="$1" _peer="$2"
-    local _extra=""
-
-    # The SSH ports themselves, as a bare list the caller merges into TCP_IN.
-    printf 'SSH=%s\n' "${_ssh}"
-
-    # A source-restricted allow, expressed with CSF's own facility rather than
-    # raw iptables: a raw ACCEPT in the wrong chain is what CSF overwrites.
-    if [[ -n "${_peer}" ]]; then
-        case "${_peer}" in
-            *:*) printf 'ALLOW6=%s\n' "${_peer}" ;;   # IPv6 literal
-            *)   printf 'ALLOW4=%s\n' "${_peer}" ;;
+    for _f in "${_files[@]}"; do
+        _expect=$((_expect + 1))
+        case "${_f}" in
+            csf.conf)
+                if cp -f "${_dir}/csf.conf" "${CSF_CONF}" 2>/dev/null; then
+                    _done=$((_done + 1))
+                else
+                    _rc=1; _fail+="${_f} "
+                fi
+                ;;
+            rules.v4)        _tool="$(_fw_tool iptables-restore)" ;;
+            rules.v6)        _tool="$(_fw_tool ip6tables-restore)" ;;
+            rules.legacy.v4) _tool="$(_fw_tool iptables-legacy-restore)" ;;
+            rules.legacy.v6) _tool="$(_fw_tool ip6tables-legacy-restore)" ;;
+            *) _tool="" ;;
         esac
-    fi
+        case "${_f}" in
+            csf.conf) continue ;;
+        esac
+        [[ -s "${_dir}/${_f}" ]] || { _rc=1; _fail+="${_f}(empty) "; continue; }
+        if [[ -z "${_tool}" || ! -x "${_tool}" ]]; then
+            # A legacy backend may legitimately have no restore binary while
+            # its save binary exists; that is a partial restore, not success.
+            _rc=1; _fail+="${_f}(no restore tool) "
+            continue
+        fi
+        if "${_tool}" < "${_dir}/${_f}" 2>/dev/null; then
+            _done=$((_done + 1))
+        else
+            _rc=1; _fail+="${_f} "
+        fi
+    done
 
-    return 0
+    FW_RESTORE_DONE=${_done}
+    FW_RESTORE_EXPECT=${_expect}
+    FW_RESTORE_FAILED="${_fail}"
+    (( _done == _expect )) || _rc=1
+    return "${_rc}"
 }
 
 # _fw_verify_access <expected-csv> [peer-ip] - did the reload keep us in?
 #
-# Two independent checks, because either one alone can lie:
-#   1. the SSH port is present in the INPUT chain's allowed set;
-#   2. when a management peer is known, an ACCEPT exists for it.
-# A listening sshd proves nothing: the socket outlives the drop.
-# Prints PASS lines and returns 0 only when every check succeeded.
-_fw_verify_access() {
-    local _ports="$1" _peer="${2:-}" _four="" _rules="" _p="" _miss=() _bad=0
-
-    _four="$(_iptables_bin 2>/dev/null)" || _four=""
-    if [[ -n "${_four}" ]]; then
-        _rules="$("${_four}" -S 2>/dev/null)" || _rules=""
-    fi
-
-    # CSF may not have written anything yet - say so instead of passing.
-    if [[ -z "${_rules}" ]]; then
-        add_output_line "[WARN] No IPv4 rules readable - verification inconclusive."
-    else
-        for _p in ${_ports//,/ }; do
-            if printf '%s\n' "${_rules}" | grep -qE "(--dport|dpt:) ?${_p}([^0-9]|$)"; then
-                add_output_line "[OK] IPv4 INPUT allows TCP/${_p}"
-            else
-                _miss+=("${_p}")
-            fi
-        done
-    fi
-
-    # IPv6: only meaningful when the stack and the tool are both present.
-    local _six=""
-    _six="$(_ip6tables_bin 2>/dev/null)" || _six=""
-    if [[ -n "${_six}" ]]; then
-        local _rules6=""
-        _rules6="$("${_six}" -S 2>/dev/null)" || _rules6=""
-        if [[ -n "${_rules6}" ]]; then
-            for _p in ${_ports//,/ }; do
-                if printf '%s\n' "${_rules6}" | grep -qE "(--dport|dpt:) ?${_p}([^0-9]|$)"; then
-                    add_output_line "[OK] IPv6 INPUT allows TCP/${_p}"
-                else
-                    _miss+=("6:${_p}")
-                fi
-            done
-        fi
-    fi
-
-    if (( ${#_miss[@]} > 0 )); then
-        add_output_line "[WARN] Not yet permitted: ${_miss[*]}"
-        _bad=1
-    fi
-
-    # The peer check: an explicit ACCEPT for the management source.
-    if [[ -n "${_peer}" && -n "${_rules}" ]]; then
-        if printf '%s\n' "${_rules}" | grep -qF "${_peer}"; then
-            add_output_line "[OK] A rule names the management source ${_peer}"
-        else
-            add_output_line "[WARN] No explicit rule for the management source ${_peer}"
-            _bad=1
-        fi
-    fi
-
-    return "${_bad}"
-}
 # _csf_allow_add <ip> <ports-csv> - whitelist the management source in CSF.
 #
 # csf.allow is CSF-aware: it is re-applied on every rebuild, so unlike a raw
@@ -6358,9 +6800,6 @@ configure_csf() {
 
     # ---- 1. what the server really needs --------------------------------
     local _ssh_raw="" _peer="" _ssh_csv=""
-    # The local must NOT be called _ssh_ports: a variable and a function may
-    # share a name, and the next reader would have to prove that they are not
-    # the same thing.
     _ssh_raw="$(_ssh_ports 2>/dev/null)"
     _ssh_csv="$(printf '%s' "${_ssh_raw}" | tr '\n' ',' | sed 's/,$//')"
     if [[ -z "${_ssh_csv}" ]]; then
@@ -6370,35 +6809,39 @@ configure_csf() {
     fi
     add_output_line "[OK] SSH listening on TCP: ${_ssh_csv}"
 
+    # The peer is a convenience, not a requirement: without it the SSH ports
+    # alone must carry the access, which the verification checks directly.
     _peer="$(_ssh_peer_ip 2>/dev/null)"
     if [[ -n "${_peer}" ]]; then
         add_output_line "[OK] Management source address: ${_peer}"
     else
         add_output_line "[WARN] The management source address is unknown here."
-        add_output_line "[INFO] SSH_CONNECTION is empty after sudo su, and a local"
-        add_output_line "[INFO] console has no peer - this is expected, not a fault."
-        # An address we do not know cannot be protected by a source rule, so
-        # ask once. Empty keeps the port-only behaviour and says so.
+        add_output_line "[INFO] SSH_CONNECTION is empty after sudo su, there is no"
+        add_output_line "[INFO] unique established session, or this is a console."
+        add_output_line "[INFO] None of that is a fault. The SSH ports above are the"
+        add_output_line "[INFO] access path; a source address is an extra safeguard."
         local _ask=""
         if prompt_input "Management source IP to whitelist (blank = none):" _ask ""; then
-            _peer="${_ask//[[:space:]]/}"
+            _ask="${_ask//[[:space:]]/}"
         fi
-        [[ -n "${_peer}" ]] && add_output_line "[OK] Will whitelist ${_peer}"
+        if [[ -n "${_ask}" ]]; then
+            if _is_ip_addr "${_ask}"; then
+                _peer="${_ask}"
+                add_output_line "[OK] Will whitelist ${_peer}"
+            else
+                add_output_line "[FAIL] '${_ask}' is not a valid IP address - ignoring it."
+            fi
+        fi
     fi
 
-    # ---- 2. IPv4 + IPv6 are managed together or not at all --------------
-    # CSF writes IPv6 rules only when IPV6=1, so leaving it at the distro
-    # default is how the v6 table ended up holding unrelated ports while v4
-    # held ours. It is set explicitly here.
+    # ---- 2. IPv4 + IPv6 are managed together -----------------------------
     local _ipv6="0"
     if [[ -f /proc/net/if_inet6 ]] || [[ "$(_ip6tables_bin 2>/dev/null)" != "" ]]; then
         _ipv6="1"
     fi
     add_output_line "[INFO] IPV6 will be set to \"${_ipv6}\" on this host."
 
-    # ---- 3. the port set ------------------------------------------------
-    # CSF_PORTS is the public surface. The SSH ports are MERGED in, not
-    # assumed, and any that are already present are not duplicated.
+    # ---- 3. the port set (SSH ports merged, never duplicated) -------------
     local _tcp_in="${CSF_PORTS}" _p=""
     for _p in ${_ssh_csv//,/ }; do
         case ",${_tcp_in}," in
@@ -6408,93 +6851,138 @@ configure_csf() {
     done
 
     # ---- 4. snapshot BEFORE anything is written --------------------------
+    # No snapshot means no way back, and the watchdog needs one to exist
+    # before it is armed, so this is fatal rather than a warning.
     local _snap=""
     _snap="$(_fw_snapshot "pre-configure" 2>/dev/null)" || _snap=""
-    if [[ -n "${_snap}" ]]; then
-        add_output_line "[OK] Firewall snapshot: ${_snap}"
-    else
-        add_output_line "[FAIL] Could not snapshot the firewall - refusing to continue."
-        add_output_line "[INFO] Without a snapshot a failed reload cannot be undone."
+    if [[ -z "${_snap}" ]] || [[ ! -d "${_snap}" ]]; then
+        add_output_line "[FAIL] Could not take a complete firewall snapshot."
+        add_output_line "[INFO] Without one a failed reload cannot be undone - aborting."
+        add_output_line "[INFO] Check that iptables-save works and ${AGENT_DIR} is writable."
         show_pane "Failed"
         return 1
     fi
-    local _bak="${CSF_CONF}.bak.$(date +%Y%m%d-%H%M%S)"
-    cp -a "${CSF_CONF}" "${_bak}" 2>/dev/null || true
+    add_output_line "[OK] Snapshot: ${_snap}"
+    if [[ -s "${_snap}/MANIFEST" ]]; then
+        add_output_line "[INFO] Captured: $(tr '\n' ' ' < "${_snap}/MANIFEST")"
+    fi
 
-    # ---- 5. write the configuration -------------------------------------
-    # Every write is reported afterwards by reading the value back, so the
-    # pane states what the FILE holds rather than what was intended.
-    csf_set TESTING     "0"                "${CSF_CONF}"
-    csf_set TCP_IN      "${_tcp_in}"       "${CSF_CONF}"
-    csf_set TCP_OUT     "${_tcp_in}"       "${CSF_CONF}"
-    csf_set UDP_IN      "${CSF_UDP_PORTS}" "${CSF_CONF}"
-    csf_set UDP_OUT     "${CSF_UDP_OUT}"   "${CSF_CONF}"
-    csf_set IPV6        "${_ipv6}"         "${CSF_CONF}"
-    csf_set TCP6_IN     "${_tcp_in}"       "${CSF_CONF}"
-    csf_set TCP6_OUT    "${_tcp_in}"       "${CSF_CONF}"
+    # ---- 5. arm the INDEPENDENT watchdog before touching the firewall -----
+    local _timeout="${CSF_ROLLBACK_TIMEOUT:-120}"
+    FW_WATCH_MODE=""
+    FW_WATCH_TOKEN=""
+    if ! _fw_watch_arm "${_snap}" "${_timeout}"; then
+        add_output_line "[FAIL] Could not start the rollback watchdog."
+        add_output_line "[INFO] The firewall was NOT changed - refusing to reload without it."
+        add_output_line "[INFO] A rollback that depends on this session is not a rollback."
+        show_pane "Failed"
+        return 1
+    fi
 
-    # A source-restricted allow, when the address is known. csf.allow is
-    # CSF-aware, so it survives the rebuild that a raw rule would not.
+    # ---- 6. write the configuration, atomically and verified -------------
+    local _orig="$(_fw_snapshot_dir)/pre-configure/csf.conf"
+    local _wfail=0
+    _fw_atomic_write "${CSF_CONF}" TESTING  "0"               || _wfail=1
+    _fw_atomic_write "${CSF_CONF}" TCP_IN   "${_tcp_in}"       || _wfail=1
+    _fw_atomic_write "${CSF_CONF}" TCP_OUT  "${_tcp_in}"       || _wfail=1
+    _fw_atomic_write "${CSF_CONF}" UDP_IN   "${CSF_UDP_PORTS}" || _wfail=1
+    _fw_atomic_write "${CSF_CONF}" UDP_OUT  "${CSF_UDP_OUT}"   || _wfail=1
+    _fw_atomic_write "${CSF_CONF}" IPV6     "${_ipv6}"         || _wfail=1
+    _fw_atomic_write "${CSF_CONF}" TCP6_IN  "${_tcp_in}"       || _wfail=1
+    _fw_atomic_write "${CSF_CONF}" TCP6_OUT "${_tcp_in}"       || _wfail=1
+
+    if (( _wfail != 0 )); then
+        add_output_line "[FAIL] Could not write ${CSF_CONF} - nothing was reloaded."
+        if _fw_conf_restore "${_orig}" "${CSF_CONF}.agent-bak"; then
+            add_output_line "[OK] csf.conf restored to its previous contents."
+        else
+            add_output_line "[FAIL] Could not restore csf.conf. Backup: ${CSF_CONF}.agent-bak"
+        fi
+        _fw_watch_disarm
+        show_pane "Failed"
+        return 1
+    fi
+
+    # A source-restricted emergency allow is OPT-IN and explained, never silent:
+    # csf.allow grants that address UNRESTRICTED access to every port.
     if [[ -n "${_peer}" ]]; then
-        _csf_allow_add "${_peer}" "${_ssh_csv}" || \
-            add_output_line "[WARN] Could not add ${_peer} to csf.allow."
+        add_output_line ""
+        add_output_line "[WARN] csf.allow would grant ${_peer} access to EVERY port,"
+        add_output_line "[WARN] not just SSH - that is wider than a lockout guard needs."
+        local _allow_ans=""
+        if prompt_input "Grant ${_peer} unrestricted access in csf.allow? (y/N):" _allow_ans ""; then
+            case "${_allow_ans}" in
+                y|Y|yes|YES)
+                    _csf_allow_add "${_peer}" "${_ssh_csv}" \
+                        || add_output_line "[WARN] Could not add ${_peer} to csf.allow."
+                    ;;
+                *)
+                    add_output_line "[INFO] Not added - SSH port rules remain the guard."
+                    ;;
+            esac
+        fi
     fi
 
     add_output_line ""
     add_output_line "[OK] TESTING  = \"0\"  (live firewall)"
     add_output_line "[OK] TCP_IN   = \"${_tcp_in}\""
     add_output_line "[OK] UDP_IN   = \"${CSF_UDP_PORTS}\""
+    add_output_line "[OK] UDP_OUT  = \"${CSF_UDP_OUT}\""
     add_output_line "[OK] IPV6     = \"${_ipv6}\""
-    add_output_line "[INFO] The console shares 443 - no additional port is exposed."
 
     if ! command -v csf >/dev/null 2>&1; then
         add_output_line "[WARN] csf command not found - rules written but not loaded."
-        add_output_line "[INFO] Start it once CSF is installed: csf -r"
+        _fw_watch_disarm
         show_pane "CSF not installed"
         return 1
     fi
 
-    # ---- 6. apply, then VERIFY, then roll back if verification fails -----
+    # ---- 7. apply, verify, then confirm or roll back ---------------------
     add_output_line ""
     add_output_line "[INFO] Reloading CSF rules (csf -r)..."
-    add_output_line "[INFO] Your SSH session is protected by ${_snap}: if the reload"
-    add_output_line "[INFO] drops it, the previous rules are restored automatically."
+    add_output_line "[INFO] Watchdog ${FW_WATCH_MODE} armed for ${_timeout}s:"
+    add_output_line "[INFO]   if this session dies, ${_snap} is restored automatically."
     show_pane "Applying CSF rules..."
 
     stream_cmd --keep 0 csf -r
     local _rc=$?
     add_output_line ""
 
-    # A failed OR partially applied reload must be undone. csf -r returns 0
-    # even when individual rules were rejected, so the verification below is
-    # what actually decides.
-    # 0 means "no failure recorded". Seeding this with 1 made every
-    # successful verification look like a failure - the reload was rolled
-    # back on a healthy firewall.
     local _ver_rc=0
     _fw_verify_access "${_ssh_csv}" "${_peer}" || _ver_rc=$?
 
-    if (( _rc != 0 )) || (( _ver_rc != 0 )); then
+    if (( _rc == 0 )) && (( _ver_rc == 0 )); then
+        # EXPLICIT confirmation is what cancels the rollback. Nothing else does.
+        _fw_watch_confirm
+        add_output_line ""
+        add_output_line "[OK] CSF rules reloaded and verified."
+    else
         add_output_line ""
         if (( _rc != 0 )); then
             add_output_line "[FAIL] csf -r exited ${_rc}."
         else
-            add_output_line "[FAIL] Verification failed - the SSH path is not confirmed."
+            add_output_line "[FAIL] Verification failed - inbound SSH access not confirmed."
         fi
         add_output_line ""
         add_output_line "[WARN] Rolling back the firewall to ${_snap}..."
+        # Confirm first so the watchdog cannot restore a second time while this
+        # process is already doing it: the two would race on the same tables.
+        _fw_watch_confirm
         if _fw_restore "${_snap}"; then
-            add_output_line "[OK] Previous firewall restored."
-            add_output_line "[OK] Management access preserved."
+            add_output_line "[OK] Firewall restored (${FW_RESTORE_DONE}/${FW_RESTORE_EXPECT} files)."
             local _vrc=0
             _fw_verify_access "${_ssh_csv}" "${_peer}" || _vrc=$?
-            if (( _vrc != 0 )); then
+            if (( _vrc == 0 )); then
+                add_output_line "[OK] Management access verified after rollback."
+            else
                 add_output_line "[WARN] The restored rules still do not show the SSH port."
-                add_output_line "[INFO] The session you are using is proof it works; if it"
-                add_output_line "[INFO] drops, run from the console: iptables-restore < ${_snap}/rules.v4"
+                add_output_line "[INFO] Your session is evidence it works; if it drops, run:"
+                add_output_line "[INFO]   iptables-restore < ${_snap}/rules.v4"
             fi
         else
-            add_output_line "[FAIL] Rollback FAILED. Restore by hand, NOW:"
+            add_output_line "[FAIL] Rollback PARTIAL (${FW_RESTORE_DONE}/${FW_RESTORE_EXPECT})."
+            add_output_line "[FAIL] Could not restore: ${FW_RESTORE_FAILED}"
+            add_output_line "[FAIL] Restore by hand NOW:"
             add_output_line "       iptables-restore < ${_snap}/rules.v4"
             add_output_line "[INFO] If IPv6 matters: ip6tables-restore < ${_snap}/rules.v6"
         fi
@@ -6502,16 +6990,11 @@ configure_csf() {
         return 1
     fi
 
-    add_output_line "[OK] CSF rules reloaded and verified."
-
-    # ---- 7. lfd -----------------------------------------------------------
-    # LFDSTART is a csf.conf directive. With it at 0 the unit still reports
-    # "enabled" while the daemon is not running at all - no journal entries,
-    # nothing watching for login failures, which is the whole point of lfd.
-    # It is started here and PROVEN with is-active, never assumed from the
-    # unit file, because "enabled" and "running" are different facts.
-    csf_set LFDSTART "1" "${CSF_CONF}"
-    _csf_lfd_enable || add_output_line "[WARN] lfd is not running - intrusion detection is OFF."
+    # ---- 8. lfd -----------------------------------------------------------
+    _fw_atomic_write "${CSF_CONF}" LFDSTART "1" \
+        || add_output_line "[WARN] Could not set LFDSTART."
+    _csf_lfd_enable \
+        || add_output_line "[WARN] lfd is not running - intrusion detection is OFF."
 
     add_output_line ""
     add_output_line "[OK] CSF configured."

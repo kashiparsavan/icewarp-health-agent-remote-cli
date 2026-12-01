@@ -258,11 +258,12 @@ being a config write plus `csf -r`; it is a snapshot / apply / verify / rollback
 transaction. The rules below are invariants, not preferences.
 
 - **A port in `TCP_IN` is necessary but it is NOT proof the session survives.**
-  This is the actual root cause of the icemail3 interruption: `csf.conf` held
-  `22` in `TCP_IN`, and SSH still dropped. CSF builds its tables from that file
-  and **replaces** the live ruleset, so anything not in it — including the
-  established-connection rules that `iptables-services` had installed — is
-  gone. Never report SSH protection because `22` appears in a config string.
+  **Confirmed:** `csf.conf` held `22` in `TCP_IN`, and SSH still dropped during
+  `csf -r`. **Plausible, not evidenced:** that `csf -r` rebuilt the tables from
+  `csf.conf` and discarded an `ESTABLISHED` accept installed by
+  `iptables-services`. The rules were never captured before the incident, so
+  that remains a hypothesis - do not restate it as the root cause. Never
+  report SSH protection because `22` appears in a config string.
 - **The SSH ports are DISCOVERED, never assumed.** `_ssh_ports` reads
   `ss -lntp` / `netstat -lntp` and selects the listeners owned by `sshd`, so a
   non-standard `Port` is covered. `22` is only the fallback when process names
@@ -298,9 +299,12 @@ transaction. The rules below are invariants, not preferences.
   ports after Proxy-First (menu 9), reached only from loopback by Nginx.
   Listing them would publish exactly what menu 9's `! -i lo` rule closes.
   Loopback is never filtered, so the host still reaches them itself.
-- **`csf.allow` is the lockout protection, not a raw iptables rule.** A raw
-  `-I INPUT -s <ip> -j ACCEPT` is wiped by the reload it is meant to protect
-  against; CSF re-applies `csf.allow` on every rebuild.
+- **A raw iptables rule is never the lockout protection.** `-I INPUT -s <ip>`
+  is wiped by the reload it is meant to protect against. The guard is instead
+  the SSH ports in `TCP_IN` plus the verification that they really landed.
+  `csf.allow` re-applies on every rebuild, so it survives - but it grants that
+  address **every** port, which is wider than needed, so it is opt-in with
+  the consequence stated (see the `csf.allow` bullet below).
 - **`LFDSTART` is set to `1` and lfd is PROVEN running.** `systemctl enabled`
   is not proof: the installer enables the unit while `LFDSTART=0` keeps the
   daemon from ever starting, which is the exact icemail3 state — enabled,
@@ -309,6 +313,48 @@ transaction. The rules below are invariants, not preferences.
   the daemon dies anyway.
 - **Never claim protection because a rule exists.** Every claim in the pane
   comes from reading state back (`grep` the live chain, `is-active` the unit).
+- **The rollback watchdog is INDEPENDENT of the session it protects.**
+  `_fw_watch_arm` starts a standalone process via `systemd-run` (transient
+  unit: own cgroup, reparented to PID 1) **before** the firewall is touched.
+  The fallback is `setsid`+`nohup`, which is weaker - same cgroup, no journal
+  entry - and `watch.mode` records which was used, so nobody mistakes one for
+  the other. A background subshell is **not** acceptable: it shares the
+  session, so the SIGHUP that ends the SSH session ends it too. Restore
+  happens only when no confirmation arrives within `CSF_ROLLBACK_TIMEOUT`
+  (default 120 s); confirmation is a **token file**, not a variable, because
+  the watcher is a separate process. The token is regenerated per run, so a
+  stale confirmation cannot cancel a new run, and `restored` makes a second
+  invocation a no-op. A failed arm **aborts the action** - a rollback that
+  depends on this session is not a rollback.
+- **Verification must read the INPUT chain, not the table.** `iptables -S`
+  dumps every chain, so `--dport 22` in OUTPUT or FORWARD once satisfied an
+  INPUT check. `_fw_input_rules` asks for `-S INPUT`; `_fw_chain_allows_port`
+  requires the rule's own chain to be INPUT, its verdict ACCEPT, and the port
+  as a destination port. A DROP never counts. A missing tool or unreadable
+  chain is a FAILURE. **What this proves:** the live INPUT chains accept the
+  SSH ports. **What it cannot prove:** that a specific established session
+  survives - that needs conntrack, and true end-to-end proof needs a new
+  connection from the management host, which the server cannot make.
+- **Snapshot completeness is a contract, not a claim.** Each backend is
+  saved through its own save binary; an existing backend that cannot be saved
+  fails the snapshot; an EMPTY dump is skipped (restoring it would wipe a
+  backend that was fine); every file is checked readable and non-empty; a
+  `MANIFEST` records what was captured; and a partial snapshot directory is
+  removed so a later restore cannot treat it as complete.
+- **Restore uses the binary of each file's OWN backend.** `rules.legacy.v4`
+  goes through `iptables-legacy-restore`, never `iptables-restore` - writing
+  nft syntax into a legacy table silently does nothing. A partial restore is
+  reported with the exact files that failed, never as success.
+- **Config writes are atomic and read back.** `_fw_atomic_write` writes a
+  sibling temp, re-reads the value, renames, re-reads again; any failure
+  restores the original `csf.conf` and aborts **before** `csf -r`.
+- **`csf.allow` is opt-in.** It grants an address access to EVERY port,
+  which is wider than a lockout guard needs, so it is offered with that
+  consequence stated and applied only on an explicit `y`. The SSH ports in
+  `TCP_IN` are the default guard.
+- **Peer detection refuses to guess.** Bracketed IPv6 is unwrapped; with more
+  than one established SSH session the function returns nothing and the
+  operator is asked. Every candidate passes `_is_ip_addr` first.
 
 **Reverse proxy — plain and minimal, but over TLS.** Nginx terminates TLS for
 the client and proxies to IceWarp's **TLS** port on loopback, so IceWarp sees a
