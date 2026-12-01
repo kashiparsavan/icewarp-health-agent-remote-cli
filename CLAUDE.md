@@ -128,6 +128,7 @@ operator data. The contract for `${AGENT_DIR}` (default `/root/agent`) is:
 | `${AGENT_DIR}/ssl/` | Generated certificates (Let's Encrypt and self-signed) |
 | `${AGENT_DIR}/config/` | Agent settings — `console_sni.conf` (console DNS name), `admin_ips.conf` (trusted admin networks) |
 | `${AGENT_DIR}/backups/` | IceWarp configuration/data backups |
+| `${AGENT_DIR}/fw/` | Firewall snapshots taken before every CSF change (`csf.conf`, `rules.v4`, `rules.v6`) — the only way back if a reload drops the session |
 | `${AGENT_DIR}/*.tar.gz` | Cached installers, reused to avoid re-downloading |
 | `${AGENT_DIR}/*.log` | Agent logs |
 
@@ -142,7 +143,7 @@ operator data. The contract for `${AGENT_DIR}` (default `/root/agent`) is:
 Rules for future changes:
 
 - The directory sweep is
-  `find "${AGENT_DIR}" -mindepth 1 -maxdepth 1 -type d ! -name 'ssl' ! -name 'backups' ! -name 'config' -exec rm -rf {} +`.
+  `find "${AGENT_DIR}" -mindepth 1 -maxdepth 1 -type d ! -name 'ssl' ! -name 'backups' ! -name 'config' ! -name 'fw' -exec rm -rf {} +`.
   **Any new feature that persists data under `${AGENT_DIR}` MUST add its
   directory to that exclusion list in the same commit.**
 - The file sweep keeps `*.log` and `*.tar.gz`; a new persistent file type needs
@@ -249,8 +250,65 @@ other; running them out of order leaves a half-configured proxy.
 | 12 | Install Nginx | Compiles Nginx **with** `--add-dynamic-module=/usr/src/ModSecurity-nginx`, so the connector must already exist. |
 | 13 | Configure Nginx | Writes the vhost, loads the module, fixes the linker path, verifies 80 + 443. |
 | 14 | Install CSF | Firewall last: opening the mail ports before the proxy exists causes no harm, but doing it after avoids a lockout during the build. |
-| 15 | Configure CSF | Applies `TCP_IN`/`UDP_IN`. Only 22/80/443 are public — the console shares 443. |
+| 15 | Configure CSF | Snapshot → write `TCP_IN`/`UDP_IN`/`IPV6` → `csf -r` → verify → roll back on failure. Public: SSH (discovered), 80/443 (the console shares 443), the mail ports, SIP and IceWarp Control. **Never 8080/8443.** |
 | 16 | RPC Access | `action_configure_rpc` — edits the console SNI and the trusted admin list, then reapplies Nginx. |
+
+**Configure CSF must never be able to lock the operator out.** Menu 15 stops
+being a config write plus `csf -r`; it is a snapshot / apply / verify / rollback
+transaction. The rules below are invariants, not preferences.
+
+- **A port in `TCP_IN` is necessary but it is NOT proof the session survives.**
+  This is the actual root cause of the icemail3 interruption: `csf.conf` held
+  `22` in `TCP_IN`, and SSH still dropped. CSF builds its tables from that file
+  and **replaces** the live ruleset, so anything not in it — including the
+  established-connection rules that `iptables-services` had installed — is
+  gone. Never report SSH protection because `22` appears in a config string.
+- **The SSH ports are DISCOVERED, never assumed.** `_ssh_ports` reads
+  `ss -lntp` / `netstat -lntp` and selects the listeners owned by `sshd`, so a
+  non-standard `Port` is covered. `22` is only the fallback when process names
+  are hidden, and that fallback is announced.
+- **The management source is discovered, and "unknown" is not an error.**
+  `_ssh_peer_ip` tries `SSH_CONNECTION`, then the peer of an established
+  session on an SSH port. An empty answer is expected after `sudo su` and on a
+  local console; it must never be read as "no protection needed". The operator
+  is asked once, and a blank answer keeps the port-only behaviour and says so.
+- **A snapshot is taken before anything is written, and its absence aborts the
+  action.** `_fw_snapshot` stores `csf.conf`, `rules.v4` and `rules.v6` under
+  `${AGENT_DIR}/fw/<tag>/`, which §5.3 makes persistent. Without it a failed
+  reload cannot be undone, so the function refuses to continue.
+- **Apply, then VERIFY, then roll back.** `csf -r` returns 0 even when
+  individual rules were rejected, so its exit status alone decides nothing.
+  `_fw_verify_access` re-reads the live INPUT chains for every SSH port on both
+  address families and checks the management source; any miss triggers
+  `_fw_restore`, and the restore is verified too.
+- **A listening sshd is not evidence.** The socket outlives the drop, so
+  verification must read the packet filter, never the listener.
+- **`iptables-restore` replaces each table wholesale**, which is why rollback
+  uses it: a half-applied state cannot survive. If restore fails, the exact
+  manual command is printed — that is the last resort, not a silent success.
+- **The firewall backend is reported, never "fixed".** `_fw_backend_of` asks
+  the binary (`iptables --version` prints `(nf_tables)` or `(legacy)`) and only
+  then falls back to the symlink target. When `iptables-legacy` holds rules,
+  `_fw_backend_report` says so and leaves them alone: flushing the other
+  backend would delete rules something else still depends on.
+- **IPv4 and IPv6 are managed together.** `IPV6`, `TCP6_IN` and `TCP6_OUT` are
+  set explicitly from whether the v6 stack really exists, instead of leaving
+  the v6 table on a distro default that disagrees with the v4 rules.
+- **8080 and 8443 are never in `CSF_PORTS`.** They are IceWarp's internal Web
+  ports after Proxy-First (menu 9), reached only from loopback by Nginx.
+  Listing them would publish exactly what menu 9's `! -i lo` rule closes.
+  Loopback is never filtered, so the host still reaches them itself.
+- **`csf.allow` is the lockout protection, not a raw iptables rule.** A raw
+  `-I INPUT -s <ip> -j ACCEPT` is wiped by the reload it is meant to protect
+  against; CSF re-applies `csf.allow` on every rebuild.
+- **`LFDSTART` is set to `1` and lfd is PROVEN running.** `systemctl enabled`
+  is not proof: the installer enables the unit while `LFDSTART=0` keeps the
+  daemon from ever starting, which is the exact icemail3 state — enabled,
+  inactive, no journal entries. `_csf_lfd_state` uses `is-active`;
+  `_csf_lfd_enable` enables, starts, then re-checks, and reports failure when
+  the daemon dies anyway.
+- **Never claim protection because a rule exists.** Every claim in the pane
+  comes from reading state back (`grep` the live chain, `is-active` the unit).
 
 **Reverse proxy — plain and minimal, but over TLS.** Nginx terminates TLS for
 the client and proxies to IceWarp's **TLS** port on loopback, so IceWarp sees a
@@ -582,7 +640,7 @@ hop is TCP only; the TLS session is between the browser and IceWarp.
   and then calls `configure_nginx`. Empty input keeps the current value;
   Esc cancels without writing. No configuration in this feature is hardcoded or
   file-only.
-- Only **22/80/443** are public; `configure_csf` opens nothing extra.
+- The public surface is the SSH ports, **80/443**, the mail ports, SIP and IceWarp Control (see the `CSF_PORTS` note in the Configure CSF section). **8080 and 8443 are never public.**
 - `_nginx_has_stream` requires BOTH `--with-stream` and
   `--with-stream_ssl_preread_module`; otherwise the agent warns and skips rather
   than emitting an invalid config.

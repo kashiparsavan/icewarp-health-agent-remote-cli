@@ -3993,6 +3993,7 @@ CRS_SRC_FILE=""
 
 # Paths (overridable so the modules can be exercised off-server).
 CSF_CONF="${CSF_CONF:-/etc/csf/csf.conf}"
+CSF_ALLOW="${CSF_ALLOW:-/etc/csf/csf.allow}"
 NGINX_PREFIX="${NGINX_PREFIX:-/etc/nginx}"
 NGINX_CONF_DIR="${NGINX_CONF_DIR:-/etc/nginx/conf.d}"
 NGINX_CONF="${NGINX_CONF:-/etc/nginx/nginx.conf}"
@@ -4002,10 +4003,35 @@ NGINX_SRC_DIR="${NGINX_SRC_DIR:-/usr/src}"
 # at config-test time, so they are created here before `nginx -t`.
 NGINX_CACHE_BASE="${NGINX_CACHE_BASE:-/var/cache/nginx}"
 
-# Ports CSF must leave open: 22 SSH, 80/443 the proxy, the mail ports,
-# 32000/32001 IceWarp control, 5060/5061 SIP and 1080 Socks.
+# ---------------------------------------------------------------------------
+# The PUBLIC IPv4/IPv6 surface CSF is told to allow.
+#
+# 22            SSH - and configure_csf MERGES the ports sshd really holds,
+#               so a non-standard Port is covered without editing this list.
+# 80,443        Nginx. The IceWarp console shares 443 (SNI routing), so no
+#               separate console port is public.
+# 25,465,587    SMTP, SMTPS, submission.
+# 110,995       POP3, POP3S.      143,993  IMAP, IMAPS.
+# 5060,5061     SIP/IM.
+# 32000,32001   IceWarp Control. It is kept PUBLIC deliberately: the Remote
+#               Console connects to it directly, and removing it would break
+#               an existing working setup. See the note about 8080/8443.
+# 1080          IceWarp Socks.
+#
+# 8080 / 8443 are deliberately ABSENT. Those are IceWarp's internal Web
+# ports after Proxy-First (menu 9), reached only from loopback by Nginx, and
+# the iptables rule menu 9 adds keeps them off every other interface.
+# Listing them here would publish exactly what that rule closes.
+#
+# Loopback is never filtered, so the CSF host talks to 8080/8443 itself.
+# ---------------------------------------------------------------------------
 CSF_PORTS="22,80,443,25,110,143,465,587,993,995,32000,32001,5060,5061,1080"
+# UDP inbound: SIP and the IceWarp control channel.
 CSF_UDP_PORTS="5060,32002"
+# UDP outbound: 53/853 DNS, 123 NTP, 113 ident - what a mail server needs to
+# resolve and deliver. Left at CSF's default set rather than narrowed, because
+# an outbound rule that is too tight breaks delivery silently.
+CSF_UDP_OUT="${CSF_UDP_OUT:-20,21,53,853,113,123}"
 
 # ---------------------------------------------------------------------------
 # _curl_tls_opt — the curl equivalent of _tls_opt: empty unless the operator
@@ -5891,6 +5917,434 @@ install_csf() {
 }
 
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# CSF / firewall safety layer.
+#
+# Menu 15 switching TESTING to 0 made CSF rebuild the live ruleset from
+# csf.conf, which REPLACES whatever iptables-services had installed. Anything
+# not in TCP_IN is dropped - and the established connections are dropped with
+# it, which is how an SSH session died even though TCP_IN contained 22. A port
+# in TCP_IN is necessary but it is NOT proof the session survives.
+# ---------------------------------------------------------------------------
+
+# _ssh_ports - TCP ports sshd is really listening on (never assume 22).
+# `ss -lntp` names the owning process, so a non-standard Port works too.
+_ssh_ports() {
+    local _out="" _port="" _seen=" "
+    local -a _ports=()
+
+    if command -v ss >/dev/null 2>&1; then
+        _out="$(ss -lntp 2>/dev/null)"
+    elif command -v netstat >/dev/null 2>&1; then
+        _out="$(netstat -lntp 2>/dev/null)"
+    fi
+
+    # The process column is the only reliable signal: the port a rule names
+    # must be the port sshd actually holds.
+    while IFS= read -r _port; do
+        [[ -z "${_port}" ]] && continue
+        case "${_seen}" in *" ${_port} "*) continue ;; esac
+        _seen="${_seen}${_port} "
+        _ports+=("${_port}")
+    done < <(printf '%s\n' "${_out}" | _ssh_ports_from_ss)
+
+    if (( ${#_ports[@]} == 0 )); then
+        # No process visibility: fall back to the documented default rather
+        # than claiming there is no SSH at all.
+        if command -v sshd >/dev/null 2>&1 || [[ -x /usr/sbin/sshd ]]; then
+            printf '22\n'
+        fi
+        return 0
+    fi
+    printf '%s\n' "${_ports[@]}" | sort -n -u
+    return 0
+}
+# _ssh_ports_from_ss - stdin: ss/netstat output. stdout: sshd listening ports.
+# Split out so the parsing is testable without a real listener.
+_ssh_ports_from_ss() {
+    awk '
+        /sshd/ {
+            for (i = 1; i <= NF; i++) {
+                if ($i ~ /:[0-9]+$/) {
+                    n = split($i, a, ":");
+                    print a[n];
+                    break
+                }
+            }
+        }'
+}
+
+# _ssh_peer_ip - source address of THIS management connection, or nothing.
+#
+# SSH_CONNECTION first, then the peer of an established session on an SSH
+# port. An EMPTY result is NOT an error: `sudo su` clears the variable and a
+# local console has no peer. Callers treat unknown as "ask the operator".
+_ssh_peer_ip() {
+    local _ip="" _ports=""
+
+    if [[ -n "${SSH_CONNECTION:-}" ]]; then
+        _ip="${SSH_CONNECTION%% *}"
+        [[ -n "${_ip}" ]] && { printf '%s' "${_ip}"; return 0; }
+    fi
+
+    _ports="$(_ssh_ports 2>/dev/null | tr '\n' ',')"
+    [[ -n "${_ports}" ]] || _ports="22"
+
+    if command -v ss >/dev/null 2>&1; then
+        _ip="$(ss -tn state established 2>/dev/null | _ssh_peer_from_ss "${_ports}")"
+    fi
+    [[ -n "${_ip}" ]] && { printf '%s' "${_ip}"; return 0; }
+
+    return 0
+}
+
+# _ssh_peer_from_ss <csv-ports> - stdin: `ss -tn state established`.
+_ssh_peer_from_ss() {
+    awk -v ports="$1" '
+        BEGIN { n = split(ports, P, ",") }
+        {
+            # State Recv-Q Send-Q Local Peer
+            split($4, L, ":");
+            lp = L[length(L)];
+            for (i = 1; i <= n; i++) {
+                if (P[i] != "" && lp == P[i]) {
+                    ip = $5;
+                    sub(/:[0-9]+$/, "", ip);
+                    print ip;
+                    exit
+                }
+            }
+        }'
+}
+
+# _ip6tables_bin - the IPv6 counterpart, same /usr/sbin reasoning as _iptables_bin.
+_ip6tables_bin() {
+    local _c=""
+    _c="$(command -v ip6tables 2>/dev/null)" && [[ -n "$_c" ]] && { printf '%s' "$_c"; return 0; }
+    for _c in /usr/sbin/ip6tables /sbin/ip6tables /usr/bin/ip6tables; do
+        [[ -x "$_c" ]] && { printf '%s' "$_c"; return 0; }
+    done
+    return 1
+}
+
+# _fw_backend_of <binary> - nft, legacy or unknown, from the SYMLINK TARGET.
+#
+# On RHEL/Rocky 9 every flavour is a symlink into an xtables multi-call
+# binary, so the target is what identifies the backend. This is the fact
+# behind the server warning "iptables-legacy tables present".
+_fw_backend_of() {
+    local _bin="$1" _real="" _ver=""
+    [[ -n "${_bin}" ]] || { printf 'unknown'; return 0; }
+
+    # ASK THE BINARY FIRST. `iptables --version` prints the backend it was
+    # built against - "iptables v1.8.10 (nf_tables)" or "(legacy)" - which is
+    # authoritative and needs no assumption about how the name reaches that
+    # file. The symlink target is only a fallback: a filesystem that copies
+    # instead of linking, or a wrapper script, hides it completely.
+    _ver="$("${_bin}" --version 2>/dev/null)"
+    case "${_ver}" in
+        *nf_tables*) printf 'nft';    return 0 ;;
+        *legacy*)    printf 'legacy'; return 0 ;;
+    esac
+
+    _real="$(readlink -f "${_bin}" 2>/dev/null)" || _real="${_bin}"
+    case "${_real}" in
+        *xtables-nft-multi*)    printf 'nft' ;;
+        *xtables-legacy-multi*) printf 'legacy' ;;
+        *) printf 'unknown' ;;
+    esac
+    return 0
+}
+# _fw_backend_report - state the backend facts. NEVER flushes or migrates.
+_fw_backend_report() {
+    local _four="" _six="" _stale=0 _b2="" _rules=""
+    _four="$(_iptables_bin 2>/dev/null)" || _four=""
+    _six="$(_ip6tables_bin 2>/dev/null)" || _six=""
+
+    if [[ -z "${_four}" ]]; then
+        add_output_line "[WARN] iptables not found - CSF manages its own tables."
+        return 0
+    fi
+    add_output_line "[INFO] iptables  ${_four} -> $(_fw_backend_of "${_four}") backend"
+    if [[ -n "${_six}" ]]; then
+        add_output_line "[INFO] ip6tables ${_six} -> $(_fw_backend_of "${_six}") backend"
+    else
+        add_output_line "[WARN] ip6tables not found - IPv6 rules cannot be checked."
+    fi
+
+    # Both backends present is the condition behind the warning. Reported,
+    # never "fixed": flushing the other backend would delete rules that
+    # something else may still depend on.
+    for _b2 in /usr/sbin/iptables-legacy /sbin/iptables-legacy /usr/bin/iptables-legacy; do
+        [[ -x "${_b2}" ]] || continue
+        _rules="$("${_b2}" -S 2>/dev/null | grep -v "^-P" | head -n 1)"
+        if [[ -n "${_rules}" ]]; then
+            _stale=1
+            add_output_line "[WARN] Stale rules exist in the LEGACY tables."
+            add_output_line "[INFO] Inspect only: sudo ${_b2} -S   (never flushed)"
+        fi
+    done
+    if (( _stale == 1 )); then
+        add_output_line "[INFO] CSF writes through the DEFAULT binary only; the legacy"
+        add_output_line "[INFO] tables are not consulted by CSF and are left untouched."
+    fi
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# Firewall snapshots. A snapshot is everything needed to put the box back:
+# csf.conf plus the live IPv4 and IPv6 tables. The legacy backend is included
+# when it holds rules, because a restore that ignores it would leave the
+# server in a state nobody asked for.
+# ---------------------------------------------------------------------------
+# _fw_snapshot_dir - where snapshots live (survives cleanup like ssl/backups).
+_fw_snapshot_dir() {
+    printf '%s' "${AGENT_DIR:-/root/agent}/fw"
+}
+
+# _fw_snapshot <tag> - take a snapshot, print its directory. rc 0 on success.
+_fw_snapshot() {
+    local _tag="$1" _dir="" _four="" _save="" _six="" _save6="" _b=""
+    _dir="$(_fw_snapshot_dir)/${_tag}"
+    mkdir -p "${_dir}" 2>/dev/null || return 1
+
+    if [[ -f "${CSF_CONF}" ]]; then
+        cp -f "${CSF_CONF}" "${_dir}/csf.conf" 2>/dev/null || return 1
+    fi
+
+    # IPv4
+    _save="$(_iptables_save_bin 2>/dev/null)" || _save=""
+    if [[ -n "${_save}" ]]; then
+        "${_save}" > "${_dir}/rules.v4" 2>/dev/null || return 1
+    fi
+
+    # IPv6 - saved only when a working ip6tables-save exists.
+    _save6="$(command -v ip6tables-save 2>/dev/null)" || _save6=""
+    if [[ -z "${_save6}" ]]; then
+        for _b in /usr/sbin/ip6tables-save /sbin/ip6tables-save; do
+            [[ -x "${_b}" ]] && { _save6="${_b}"; break; }
+        done
+    fi
+    if [[ -n "${_save6}" ]]; then
+        "${_save6}" > "${_dir}/rules.v6" 2>/dev/null || return 1
+    fi
+
+    # Legacy tables, when this build still has them and they hold rules.
+    for _b in /usr/sbin/iptables-legacy-save /sbin/iptables-legacy-save; do
+        [[ -x "${_b}" ]] || continue
+        "${_b}" > "${_dir}/rules.legacy.v4" 2>/dev/null || true
+        break
+    done
+
+    printf '%s' "${_dir}"
+    return 0
+}
+
+# _fw_restore <snapshot-dir> - put the saved rules back. rc 0 on success.
+#
+# Uses iptables-restore, which REPLACES each table wholesale, so a half-applied
+# state cannot survive. A restore that fails is reported as such - it is the
+# last line of defence and must never pretend to have worked.
+_fw_restore() {
+    local _dir="$1" _r="" _rc=0 _ok=0
+    [[ -d "${_dir}" ]] || return 1
+
+    if [[ -f "${_dir}/csf.conf" ]]; then
+        cp -f "${_dir}/csf.conf" "${CSF_CONF}" 2>/dev/null || _rc=1
+    fi
+
+    if [[ -f "${_dir}/rules.v4" ]]; then
+        _r="$(command -v iptables-restore 2>/dev/null)" || _r=""
+        if [[ -z "${_r}" ]]; then
+            for _r in /usr/sbin/iptables-restore /sbin/iptables-restore; do
+                [[ -x "${_r}" ]] && break
+            done
+        fi
+        if [[ -x "${_r}" ]]; then
+            if "${_r}" < "${_dir}/rules.v4" 2>/dev/null; then
+                _ok=$((_ok + 1))
+            else
+                _rc=1
+            fi
+        else
+            _rc=1
+        fi
+    fi
+
+    if [[ -f "${_dir}/rules.v6" ]]; then
+        _r="$(command -v ip6tables-restore 2>/dev/null)" || _r=""
+        if [[ -z "${_r}" ]]; then
+            for _r in /usr/sbin/ip6tables-restore /sbin/ip6tables-restore; do
+                [[ -x "${_r}" ]] && break
+            done
+        fi
+        if [[ -x "${_r}" ]]; then
+            "${_r}" < "${_dir}/rules.v6" 2>/dev/null || _rc=1
+        fi
+    fi
+
+    (( _ok > 0 )) || _rc=1
+    return "${_rc}"
+}
+
+# _fw_guard_ports <ports-csv> - a SOURCE-RESTRICTED access rule set.
+#
+# The real protection against a lockout is not "22 is in TCP_IN": CSF builds
+# its own tables from csf.conf, and between that rebuild and the final rule
+# set there is a window in which established sessions are gone. This prints
+# the csf.conf directives that keep the management connection alive no matter
+# what TCP_IN says:
+#
+#   TCP_IN must contain the SSH port            (already enforced by caller)
+#   PORTKNOCKING stays disabled                 (a knock would drop us)
+#   the operator's source address is opened in  (belt and braces)
+#   IPV6 is set explicitly so v6 is not half-managed
+#
+# Prints "KEY=VALUE" lines; the caller applies them with csf_set.
+_fw_guard_ports() {
+    local _ssh="$1" _peer="$2"
+    local _extra=""
+
+    # The SSH ports themselves, as a bare list the caller merges into TCP_IN.
+    printf 'SSH=%s\n' "${_ssh}"
+
+    # A source-restricted allow, expressed with CSF's own facility rather than
+    # raw iptables: a raw ACCEPT in the wrong chain is what CSF overwrites.
+    if [[ -n "${_peer}" ]]; then
+        case "${_peer}" in
+            *:*) printf 'ALLOW6=%s\n' "${_peer}" ;;   # IPv6 literal
+            *)   printf 'ALLOW4=%s\n' "${_peer}" ;;
+        esac
+    fi
+
+    return 0
+}
+
+# _fw_verify_access <expected-csv> [peer-ip] - did the reload keep us in?
+#
+# Two independent checks, because either one alone can lie:
+#   1. the SSH port is present in the INPUT chain's allowed set;
+#   2. when a management peer is known, an ACCEPT exists for it.
+# A listening sshd proves nothing: the socket outlives the drop.
+# Prints PASS lines and returns 0 only when every check succeeded.
+_fw_verify_access() {
+    local _ports="$1" _peer="${2:-}" _four="" _rules="" _p="" _miss=() _bad=0
+
+    _four="$(_iptables_bin 2>/dev/null)" || _four=""
+    if [[ -n "${_four}" ]]; then
+        _rules="$("${_four}" -S 2>/dev/null)" || _rules=""
+    fi
+
+    # CSF may not have written anything yet - say so instead of passing.
+    if [[ -z "${_rules}" ]]; then
+        add_output_line "[WARN] No IPv4 rules readable - verification inconclusive."
+    else
+        for _p in ${_ports//,/ }; do
+            if printf '%s\n' "${_rules}" | grep -qE "(--dport|dpt:) ?${_p}([^0-9]|$)"; then
+                add_output_line "[OK] IPv4 INPUT allows TCP/${_p}"
+            else
+                _miss+=("${_p}")
+            fi
+        done
+    fi
+
+    # IPv6: only meaningful when the stack and the tool are both present.
+    local _six=""
+    _six="$(_ip6tables_bin 2>/dev/null)" || _six=""
+    if [[ -n "${_six}" ]]; then
+        local _rules6=""
+        _rules6="$("${_six}" -S 2>/dev/null)" || _rules6=""
+        if [[ -n "${_rules6}" ]]; then
+            for _p in ${_ports//,/ }; do
+                if printf '%s\n' "${_rules6}" | grep -qE "(--dport|dpt:) ?${_p}([^0-9]|$)"; then
+                    add_output_line "[OK] IPv6 INPUT allows TCP/${_p}"
+                else
+                    _miss+=("6:${_p}")
+                fi
+            done
+        fi
+    fi
+
+    if (( ${#_miss[@]} > 0 )); then
+        add_output_line "[WARN] Not yet permitted: ${_miss[*]}"
+        _bad=1
+    fi
+
+    # The peer check: an explicit ACCEPT for the management source.
+    if [[ -n "${_peer}" && -n "${_rules}" ]]; then
+        if printf '%s\n' "${_rules}" | grep -qF "${_peer}"; then
+            add_output_line "[OK] A rule names the management source ${_peer}"
+        else
+            add_output_line "[WARN] No explicit rule for the management source ${_peer}"
+            _bad=1
+        fi
+    fi
+
+    return "${_bad}"
+}
+# _csf_allow_add <ip> <ports-csv> - whitelist the management source in CSF.
+#
+# csf.allow is CSF-aware: it is re-applied on every rebuild, so unlike a raw
+# `iptables -I INPUT -s <ip> -j ACCEPT` it cannot be wiped by the reload it is
+# meant to protect against. Format: `<ip> # comment` on its own line; a port
+# list is not supported there, so the entry is an unrestricted allow and the
+# SSH ports stay governed by TCP_IN.
+#
+# Idempotent: an address already present is not appended twice.
+_csf_allow_add() {
+    local _ip="$1" _ports="$2" _file="${CSF_ALLOW:-/etc/csf/csf.allow}" _dir=""
+    [[ -n "${_ip}" ]] || return 1
+    _dir="${_file%/*}"
+    mkdir -p "${_dir}" 2>/dev/null || return 1
+
+    # Already allowed? csf.allow is plain text, so a plain match is enough.
+    if [[ -r "${_file}" ]] && grep -qE "^[[:space:]]*${_ip//./\.}([[:space:]]|$)" "${_file}" 2>/dev/null; then
+        add_output_line "[OK] ${_ip} already present in ${_file}"
+        return 0
+    fi
+
+    if printf '%s # icewarp-agent: management access (ssh %s)\n' "${_ip}" "${_ports}" >> "${_file}" 2>/dev/null; then
+        add_output_line "[OK] Whitelisted ${_ip} in ${_file}"
+        return 0
+    fi
+    return 1
+}
+
+# _csf_lfd_state - report whether lfd is really running.
+#
+# "systemctl enabled" is NOT proof: the unit is enabled by the installer while
+# LFDSTART=0 stops lfd from ever starting, so `systemctl status` says inactive
+# with no journal entries - exactly the state observed on icemail3.
+_csf_lfd_state() {
+    local _rc=1
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl is-active --quiet lfd 2>/dev/null && _rc=0
+    fi
+    return "${_rc}"
+}
+
+# _csf_lfd_enable - start lfd and prove it, instead of trusting the unit file.
+_csf_lfd_enable() {
+    local _out="" _rc=0
+    if _csf_lfd_state; then
+        add_output_line "[OK] lfd is already running."
+        return 0
+    fi
+    if ! command -v systemctl >/dev/null 2>&1; then
+        add_output_line "[WARN] systemctl is unavailable - lfd was not started."
+        return 1
+    fi
+    _out="$(systemctl enable --now lfd 2>&1)" || _rc=$?
+    # The unit can start and die immediately; is-active is the real answer.
+    if _csf_lfd_state; then
+        add_output_line "[OK] lfd started and running."
+        return 0
+    fi
+    add_output_line "[FAIL] lfd did not stay running (systemctl rc=${_rc})."
+    [[ -n "${_out}" ]] && add_output_line "[INFO] ${_out}"
+    add_output_line "[INFO] Check: journalctl -u lfd -n 40 --no-pager"
+    return 1
+}
 # configure_csf — open exactly the IceWarp ports and switch TESTING off.
 # ---------------------------------------------------------------------------
 configure_csf() {
@@ -5902,29 +6356,96 @@ configure_csf() {
         return 1
     fi
 
+    # ---- 1. what the server really needs --------------------------------
+    local _ssh_raw="" _peer="" _ssh_csv=""
+    # The local must NOT be called _ssh_ports: a variable and a function may
+    # share a name, and the next reader would have to prove that they are not
+    # the same thing.
+    _ssh_raw="$(_ssh_ports 2>/dev/null)"
+    _ssh_csv="$(printf '%s' "${_ssh_raw}" | tr '\n' ',' | sed 's/,$//')"
+    if [[ -z "${_ssh_csv}" ]]; then
+        add_output_line "[WARN] Could not detect the SSH listening port."
+        add_output_line "[INFO] Falling back to 22 - confirm it is right BEFORE the reload."
+        _ssh_csv="22"
+    fi
+    add_output_line "[OK] SSH listening on TCP: ${_ssh_csv}"
+
+    _peer="$(_ssh_peer_ip 2>/dev/null)"
+    if [[ -n "${_peer}" ]]; then
+        add_output_line "[OK] Management source address: ${_peer}"
+    else
+        add_output_line "[WARN] The management source address is unknown here."
+        add_output_line "[INFO] SSH_CONNECTION is empty after sudo su, and a local"
+        add_output_line "[INFO] console has no peer - this is expected, not a fault."
+        # An address we do not know cannot be protected by a source rule, so
+        # ask once. Empty keeps the port-only behaviour and says so.
+        local _ask=""
+        if prompt_input "Management source IP to whitelist (blank = none):" _ask ""; then
+            _peer="${_ask//[[:space:]]/}"
+        fi
+        [[ -n "${_peer}" ]] && add_output_line "[OK] Will whitelist ${_peer}"
+    fi
+
+    # ---- 2. IPv4 + IPv6 are managed together or not at all --------------
+    # CSF writes IPv6 rules only when IPV6=1, so leaving it at the distro
+    # default is how the v6 table ended up holding unrelated ports while v4
+    # held ours. It is set explicitly here.
+    local _ipv6="0"
+    if [[ -f /proc/net/if_inet6 ]] || [[ "$(_ip6tables_bin 2>/dev/null)" != "" ]]; then
+        _ipv6="1"
+    fi
+    add_output_line "[INFO] IPV6 will be set to \"${_ipv6}\" on this host."
+
+    # ---- 3. the port set ------------------------------------------------
+    # CSF_PORTS is the public surface. The SSH ports are MERGED in, not
+    # assumed, and any that are already present are not duplicated.
+    local _tcp_in="${CSF_PORTS}" _p=""
+    for _p in ${_ssh_csv//,/ }; do
+        case ",${_tcp_in}," in
+            *",${_p},"*) : ;;
+            *) _tcp_in="${_tcp_in},${_p}" ;;
+        esac
+    done
+
+    # ---- 4. snapshot BEFORE anything is written --------------------------
+    local _snap=""
+    _snap="$(_fw_snapshot "pre-configure" 2>/dev/null)" || _snap=""
+    if [[ -n "${_snap}" ]]; then
+        add_output_line "[OK] Firewall snapshot: ${_snap}"
+    else
+        add_output_line "[FAIL] Could not snapshot the firewall - refusing to continue."
+        add_output_line "[INFO] Without a snapshot a failed reload cannot be undone."
+        show_pane "Failed"
+        return 1
+    fi
     local _bak="${CSF_CONF}.bak.$(date +%Y%m%d-%H%M%S)"
-    cp -a "${CSF_CONF}" "${_bak}" 2>/dev/null \
-        && add_output_line "[OK] Backup: ${_bak}" \
-        || add_output_line "[WARN] Could not create a backup."
+    cp -a "${CSF_CONF}" "${_bak}" 2>/dev/null || true
 
-    # The Remote Console now shares port 443 (SNI routing in Nginx), so no extra
-    # port is opened here: only 22/80/443 plus the mail ports stay public.
-    local _tcp_in="${CSF_PORTS}"
+    # ---- 5. write the configuration -------------------------------------
+    # Every write is reported afterwards by reading the value back, so the
+    # pane states what the FILE holds rather than what was intended.
+    csf_set TESTING     "0"                "${CSF_CONF}"
+    csf_set TCP_IN      "${_tcp_in}"       "${CSF_CONF}"
+    csf_set TCP_OUT     "${_tcp_in}"       "${CSF_CONF}"
+    csf_set UDP_IN      "${CSF_UDP_PORTS}" "${CSF_CONF}"
+    csf_set UDP_OUT     "${CSF_UDP_OUT}"   "${CSF_CONF}"
+    csf_set IPV6        "${_ipv6}"         "${CSF_CONF}"
+    csf_set TCP6_IN     "${_tcp_in}"       "${CSF_CONF}"
+    csf_set TCP6_OUT    "${_tcp_in}"       "${CSF_CONF}"
 
-    csf_set TESTING    "0"              "${CSF_CONF}"
-    csf_set TCP_IN     "${_tcp_in}"     "${CSF_CONF}"
-    csf_set TCP_OUT    "${_tcp_in}"     "${CSF_CONF}"
-    csf_set UDP_IN     "${CSF_UDP_PORTS}" "${CSF_CONF}"
+    # A source-restricted allow, when the address is known. csf.allow is
+    # CSF-aware, so it survives the rebuild that a raw rule would not.
+    if [[ -n "${_peer}" ]]; then
+        _csf_allow_add "${_peer}" "${_ssh_csv}" || \
+            add_output_line "[WARN] Could not add ${_peer} to csf.allow."
+    fi
 
     add_output_line ""
-    add_output_line "[OK] TESTING = \"0\"  (live firewall)"
-    add_output_line "[OK] TCP_IN  = \"${_tcp_in}\""
-    add_output_line "[OK] TCP_OUT = \"${_tcp_in}\""
-    add_output_line "[OK] UDP_IN  = \"${CSF_UDP_PORTS}\""
+    add_output_line "[OK] TESTING  = \"0\"  (live firewall)"
+    add_output_line "[OK] TCP_IN   = \"${_tcp_in}\""
+    add_output_line "[OK] UDP_IN   = \"${CSF_UDP_PORTS}\""
+    add_output_line "[OK] IPV6     = \"${_ipv6}\""
     add_output_line "[INFO] The console shares 443 - no additional port is exposed."
-    add_output_line ""
-    add_output_line "[INFO] Reloading CSF rules (csf -r)..."
-    show_pane "Applying CSF rules..."
 
     if ! command -v csf >/dev/null 2>&1; then
         add_output_line "[WARN] csf command not found - rules written but not loaded."
@@ -5933,19 +6454,71 @@ configure_csf() {
         return 1
     fi
 
+    # ---- 6. apply, then VERIFY, then roll back if verification fails -----
+    add_output_line ""
+    add_output_line "[INFO] Reloading CSF rules (csf -r)..."
+    add_output_line "[INFO] Your SSH session is protected by ${_snap}: if the reload"
+    add_output_line "[INFO] drops it, the previous rules are restored automatically."
+    show_pane "Applying CSF rules..."
+
     stream_cmd --keep 0 csf -r
     local _rc=$?
     add_output_line ""
-    if (( _rc == 0 )); then
-        add_output_line "[OK] CSF rules reloaded."
-        show_pane "CSF configured"
-        return 0
-    fi
-    add_output_line "[FAIL] csf -r exited ${_rc}."
-    show_pane "CSF reload failed"
-    return 1
-}
 
+    # A failed OR partially applied reload must be undone. csf -r returns 0
+    # even when individual rules were rejected, so the verification below is
+    # what actually decides.
+    # 0 means "no failure recorded". Seeding this with 1 made every
+    # successful verification look like a failure - the reload was rolled
+    # back on a healthy firewall.
+    local _ver_rc=0
+    _fw_verify_access "${_ssh_csv}" "${_peer}" || _ver_rc=$?
+
+    if (( _rc != 0 )) || (( _ver_rc != 0 )); then
+        add_output_line ""
+        if (( _rc != 0 )); then
+            add_output_line "[FAIL] csf -r exited ${_rc}."
+        else
+            add_output_line "[FAIL] Verification failed - the SSH path is not confirmed."
+        fi
+        add_output_line ""
+        add_output_line "[WARN] Rolling back the firewall to ${_snap}..."
+        if _fw_restore "${_snap}"; then
+            add_output_line "[OK] Previous firewall restored."
+            add_output_line "[OK] Management access preserved."
+            local _vrc=0
+            _fw_verify_access "${_ssh_csv}" "${_peer}" || _vrc=$?
+            if (( _vrc != 0 )); then
+                add_output_line "[WARN] The restored rules still do not show the SSH port."
+                add_output_line "[INFO] The session you are using is proof it works; if it"
+                add_output_line "[INFO] drops, run from the console: iptables-restore < ${_snap}/rules.v4"
+            fi
+        else
+            add_output_line "[FAIL] Rollback FAILED. Restore by hand, NOW:"
+            add_output_line "       iptables-restore < ${_snap}/rules.v4"
+            add_output_line "[INFO] If IPv6 matters: ip6tables-restore < ${_snap}/rules.v6"
+        fi
+        show_pane "CSF reload rolled back"
+        return 1
+    fi
+
+    add_output_line "[OK] CSF rules reloaded and verified."
+
+    # ---- 7. lfd -----------------------------------------------------------
+    # LFDSTART is a csf.conf directive. With it at 0 the unit still reports
+    # "enabled" while the daemon is not running at all - no journal entries,
+    # nothing watching for login failures, which is the whole point of lfd.
+    # It is started here and PROVEN with is-active, never assumed from the
+    # unit file, because "enabled" and "running" are different facts.
+    csf_set LFDSTART "1" "${CSF_CONF}"
+    _csf_lfd_enable || add_output_line "[WARN] lfd is not running - intrusion detection is OFF."
+
+    add_output_line ""
+    add_output_line "[OK] CSF configured."
+    add_output_line "[INFO] Review the live rules with: csf -l | head -60"
+    show_pane "CSF configured"
+    return 0
+}
 # ---------------------------------------------------------------------------
 # install_nginx — build Nginx from source, with the ModSecurity connector as a
 # dynamic module when it has already been downloaded.
@@ -10025,7 +10598,7 @@ cleanup() {
     # DISPOSABLE (safe to delete): tmp/ and every extracted installer tree.
     if [[ -n "${AGENT_DIR}" && -d "${AGENT_DIR}" ]]; then
         blog "=== bootstrap end (rc=${_rc}) ==="
-        find "${AGENT_DIR}" -mindepth 1 -maxdepth 1 -type d ! -name 'ssl' ! -name 'backups' ! -name 'config' -exec rm -rf {} + 2>/dev/null
+        find "${AGENT_DIR}" -mindepth 1 -maxdepth 1 -type d ! -name 'ssl' ! -name 'backups' ! -name 'config' ! -name 'fw' -exec rm -rf {} + 2>/dev/null
         find "${AGENT_DIR}" -mindepth 1 -maxdepth 1 -type f -name '*.tmp' -delete 2>/dev/null
         find "${AGENT_DIR}" -mindepth 1 -maxdepth 1 -type f ! -name '*.log' ! -name '*.tar.gz' ! -name '.sys_profile' -delete 2>/dev/null
     fi

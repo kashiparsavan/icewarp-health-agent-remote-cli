@@ -7,6 +7,59 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- **Configure CSF can no longer lock the administrator out.** Menu 15 was a
+  config write followed by `csf -r`. `TCP_IN` contained `22` and SSH still
+  dropped, because `csf -r` builds the tables from `csf.conf` and **replaces**
+  the live ruleset: everything not in that file, including the
+  established-connection rules `iptables-services` had installed, is discarded.
+  A port in a config string was never evidence that a session survives.
+
+  It is now a snapshot / apply / verify / rollback transaction:
+
+  - `_ssh_ports` discovers the listening ports from `ss -lntp` by process name,
+    so a non-standard `Port` is covered and `22` is only an announced fallback.
+  - `_ssh_peer_ip` finds the management source from `SSH_CONNECTION`, then from
+    an established session on an SSH port. Empty is expected after `sudo su`
+    and on a console; it is never read as "no protection needed" — the
+    operator is asked once instead.
+  - `_fw_snapshot` writes `csf.conf`, `rules.v4` and `rules.v6` under
+    `${AGENT_DIR}/fw/<tag>/` **before** anything is written, and a failed
+    snapshot aborts the action.
+  - `_fw_verify_access` re-reads the live INPUT chains for every SSH port on
+    both address families, plus the management source. `csf -r` exits 0 even
+    when rules were rejected, so its status alone decides nothing.
+  - Any miss calls `_fw_restore` (`iptables-restore`, which replaces each table
+    wholesale) and verifies the restored rules too. A failed restore prints the
+    exact manual command instead of claiming success.
+  - The management source is whitelisted in `csf.allow`, not with a raw
+    `iptables -I`, because a raw rule is wiped by the reload it protects
+    against while CSF re-applies `csf.allow` on every rebuild.
+
+- **The firewall backend is reported instead of guessed.** `_fw_backend_of`
+  asks the binary first (`iptables --version` prints `(nf_tables)` or
+  `(legacy)`), because on RHEL/Rocky 9 every flavour is a symlink into an
+  xtables multi-call binary and a filesystem that copies rather than links
+  hides the target. `_fw_backend_report` states both families, reports stale
+  `iptables-legacy` rules, and never flushes them — the other backend may be
+  in use by something else.
+
+- **IPv6 is written explicitly.** `IPV6`, `TCP6_IN` and `TCP6_OUT` are set from
+  whether the v6 stack really exists, instead of leaving the v6 table on a
+  distro default that disagreed with the v4 rules.
+
+- **LFD is started and proven.** `LFDSTART=0` kept lfd from ever running while
+  the unit reported `enabled` — inactive, no journal entries. `LFDSTART` is now
+  set to `1`, `_csf_lfd_state` uses `systemctl is-active`, and
+  `_csf_lfd_enable` reports failure when the daemon dies anyway.
+
+- **The public port set is stated, not implied.** `CSF_PORTS` is documented
+  service by service, `UDP_OUT` covers DNS and NTP, and **8080/8443 are absent**
+  — they are IceWarp's internal Web ports after Proxy-First, reached only from
+  loopback by Nginx.
+
+`${AGENT_DIR}/fw/` is added to the `cleanup()` exclusions in the same commit,
+so a snapshot survives the exit that would otherwise delete it.
+
 - **CSF installs its Perl runtime before the installer runs.** The install
   succeeded and left a binary that could not start:
 
