@@ -3628,6 +3628,35 @@ _http_code_of() {
     printf '%s' "${_c}"
 }
 
+# ------------------------------------------------------------
+# _wait_return - hold the pane until the operator dismisses it.
+#
+# Option 1 is a static browser: it prints the tables and waits. Enter or 0
+# returns to the menu, exactly as the footer says. The read is a plain
+# `read -r` on /dev/tty so a lone Enter (an empty line) is a valid answer -
+# unlike the TUI key loop, this is a one-shot prompt with its own line
+# discipline restored.
+# ------------------------------------------------------------
+_wait_return() {
+    local _stty_save=""
+
+    _stty_save="$(stty -g 2>/dev/null </dev/tty || true)"
+    # icanon: the terminal must assemble a full line and echo it, so Enter
+    # alone is delivered as an empty string rather than nothing at all.
+    stty icanon echo 2>/dev/null </dev/tty || true
+
+    printf '\nPress Enter (or 0) to return to the main menu... ' > /dev/tty
+    # Enter and 0 are BOTH just "a line arrived": the value is not used,
+    # which is why neither can be rejected.
+    IFS= read -r _ < /dev/tty || true
+
+    if [[ -n "${_stty_save}" ]]; then
+        stty "${_stty_save}" 2>/dev/null </dev/tty || true
+    fi
+    stty -icanon -echo min 1 time 0 2>/dev/null </dev/tty || true
+    return 0
+}
+
 # action_check_versions -- list every published IceWarp package with the
 # EXACT version read from inside each archive (HTTP Range), never from its
 # filename. ParsAvan needs Basic Auth, so _dl_creds_ensure runs first.
@@ -3637,9 +3666,8 @@ action_check_versions() {
     local _ua='Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36'
     local _official_base="${ICEWARP_OFFICIAL_REPO:-}"
     local _pa_pkg="${ICEWARP_PARS_AVAN_URL:-}"
-    local _pa_dir="" _official_rows=() _pa_rows=() _all=()
-    local _url="" _existing="" _dup=0 _cred_ok=0 _probe="" _file="" _exact=""
-    local _latest143="" _cand="" _key="" _seen=""
+    local _pa_dir="" _official_rows=() _pa_rows=()
+    local _url="" _file="" _exact="" _key="" _cred_ok=0
     # Raw manifest evidence for the [DEBUG] lines printed with the tables.
     local _raw_manifest="" _mf_status=""
     local -A _have=()
@@ -3736,12 +3764,6 @@ action_check_versions() {
         # the operator manifest, probes every candidate and prints what really
         # answers. Option 1 renders these rows; Option 2 takes the first one.
         local _pa_list="" _pv="" _pf="" _pu=""
-        # Prove the list is DOWNLOADED, not hardcoded: keep what the
-        # manifest actually answered and the raw versions it held.
-        _raw_manifest=""
-        _mf_status=""
-        _mf_status="$(pars_avan_manifest_code)"
-        _raw_manifest="$(pars_avan_versions_from_manifest "${_pa_dir}" 2>/dev/null)" || _raw_manifest=""
         # Captured here, PRINTED after the pane is cleared further down:
         # LOG_BUFFER is reset when the tables are drawn, so a line added
         # now would be wiped before the operator ever saw it.
@@ -3786,176 +3808,75 @@ action_check_versions() {
         return 1
     fi
 
+    # ---- 3. render the tables ----------------------------------------------
+    # ONE numbered list across both mirrors, newest first within each. The
+    # numbers are assigned only after both tables are known, so a number can
+    # never be ambiguous about which mirror it means.
     local -a _ord=()
-    local -A _num=()
-    local _i=0 _src="" _line=""
+    local _i=0 _r="" _exact="" _file="" _url="" _line=""
     local _sorted_official=() _sorted_pa=()
-    while IFS= read -r _line; do _sorted_official+=("${_line}"); done \
-        < <(printf '%s\n' "${_official_rows[@]}" | grep -v '^$' | sort -t'|' -k1,1Vr)
-    # ParsAvan: every row is an ordinary manifest entry now, so a plain
-    # newest-first sort is the whole rule.
+
+    while IFS= read -r _line; do
+        [[ -n "${_line}" ]] && _sorted_official+=("${_line}")
+    done < <(printf '%s\n' "${_official_rows[@]}" | grep -v '^$' | sort -t'|' -k1,1Vr)
     while IFS= read -r _line; do
         [[ -n "${_line}" ]] && _sorted_pa+=("${_line}")
     done < <(printf '%s\n' "${_pa_rows[@]}" | grep -v '^$' | sort -t'|' -k1,1Vr)
 
     LOG_BUFFER=()
-    # PROOF that the list is downloaded, printed above the tables.
-    # The pane was just cleared, so these lines survive to the screen.
-    add_output_line "[DEBUG] Manifest: ${_pa_dir%/}/VERSION -> HTTP ${_mf_status:-skipped}"
-    if [[ -n "${_raw_manifest}" ]]; then
-        add_output_line "[DEBUG] Remote VERSION file content: $(printf '%s' "${_raw_manifest}" | tr '\n' ' ')"
-    else
-        add_output_line "[DEBUG] Remote VERSION file content: <empty - mirror gave no versions>"
-    fi
+    add_output_line "[INFO] Exact versions are read from inside each archive; filenames are never trusted."
     add_output_line ""
+
+    # ---- Official mirror --------------------------------------------------
     add_output_line "--- Official Mirror ---"
-    printf -v _line '%-4s | %-22s | %s' "No." "Exact Version" "Filename"
-    add_output_line "${_line}"
-    add_output_line "-----|------------------------|---------------------------------------"
+    if (( ${#_sorted_official[@]} == 0 )); then
+        add_output_line "    (no packages listed)"
+        add_output_line ""
+    fi
     for _r in "${_sorted_official[@]}"; do
         IFS='|' read -r _exact _file _url <<< "${_r}"
         _i=$(( _i + 1 ))
-        _num["Official|${_file}"]="${_i}"
         _ord+=("Official|${_r}")
-        printf -v _line '[%d]  | %-22s | %s' "${_i}" "${_exact}" "${_file}"
+        printf -v _line '[%d] %s' "${_i}" "${_exact}"
         add_output_line "${_line}"
+        add_output_line "    URL: ${_url}"
+        add_output_line ""
     done
 
-    add_output_line ""
+    # ---- ParsAvan mirror --------------------------------------------------
     add_output_line "--- ParsAvan Mirror ---"
-    printf -v _line '%-4s | %-22s | %s' "No." "Exact Version" "Filename"
-    add_output_line "${_line}"
-    add_output_line "-----|------------------------|---------------------------------------"
+    if (( ${#_sorted_pa[@]} == 0 )); then
+        add_output_line "    (no packages listed)"
+        add_output_line ""
+    fi
     for _r in "${_sorted_pa[@]}"; do
         IFS='|' read -r _exact _file _url <<< "${_r}"
         _i=$(( _i + 1 ))
-        _num["ParsAvan|${_file}"]="${_i}"
         _ord+=("ParsAvan|${_r}")
-        printf -v _line '[%d]  | %-22s | %s' "${_i}" "${_exact}" "${_file}"
+        printf -v _line '[%d] %s' "${_i}" "${_exact}"
         add_output_line "${_line}"
+        add_output_line "    URL: ${_url}"
+        add_output_line ""
     done
 
-    # The bound the operator is told about and the bound the validation uses
-    # must be the SAME thing: the length of the list that was actually built.
-    # A separate counter drifted from the rows once, so it is derived, never
-    # carried in its own variable.
-    local _count="${#_ord[@]}"
-    add_output_line ""
-    add_output_line "[INFO] Exact versions are read from inside each archive."
-    add_output_line "[INFO] Enter a number (1-${_count}) to copy its URL, or press Enter to cancel."
-    add_output_line "[INFO] This is a browser only: install from Option 2 -> Custom URL."
-    add_output_line ""
-    show_pane "Select a package to copy its URL (Enter to cancel)"
-
-    # ---- 4. read the selection --------------------------------------------
-    # NO Enter. `read -n 2 -s -r` returns as soon as two characters arrive OR
-    # the short timeout expires, whichever comes first, so typing "6" selects
-    # row 6 at once and typing "12" selects row 12 - one keystroke rule for
-    # both, with no newline to wait for.
-    #
-    # -s hides the input, so the digit is echoed by US on the prompt line and
-    # left visible for a moment before the pane is redrawn.
-    local _input="" _stty_save=""
-
-    _stty_save="$(stty -g 2>/dev/null </dev/tty || true)"
-    stty -icanon -echo min 1 time 0 2>/dev/null </dev/tty || true
-    printf 'Copy URL for package (1-%d), or press Enter to cancel: ' "${_count}" > /dev/tty
-
-    IFS= read -rsn2 -t 1.5 _input < /dev/tty || true
-    _input="${_input//[[:space:]]/}"
-
-    # Echo what was typed so the operator can see their choice being
-    # accepted, then pause briefly before the screen changes.
-    if [[ -n "${_input}" ]]; then
-        printf '%s' "${_input}" > /dev/tty
-        sleep 0.35 2>/dev/null || true
-    fi
-
-    # Restore the TUI discipline and erase the prompt line.
-    if [[ -n "${_stty_save}" ]]; then
-        stty "${_stty_save}" 2>/dev/null </dev/tty || true
-    fi
-    stty -icanon -echo min 1 time 0 2>/dev/null </dev/tty || true
-    printf '\r\033[2K' > /dev/tty
-    # Strip anything a terminal may still deliver around the digits.
-    _input="${_input//[[:space:]]/}"
-    _input="${_input//$'\r'/}"
-    _input="${_input//$'\n'/}"
-
-    if [[ -z "${_input}" ]]; then
-        add_output_line "[INFO] Cancelled - nothing was copied."
-        show_pane
-        return 0
-    fi
-    # The bound must be the list that was actually built, never a counter.
-    if ! [[ "${_input}" =~ ^[0-9]+$ ]] || (( 10#${_input} < 1 || 10#${_input} > ${#_ord[@]} )); then
-        add_output_line "[FAIL] Invalid selection: '${_input}' (expected 1-${_count})."
-        show_pane "Invalid selection"
+    if (( ${#_ord[@]} == 0 )); then
+        add_output_line "[FAIL] No versions found on either mirror."
+        add_output_line "[INFO] Check the mirror URLs in VERSION, network access, and Basic Auth."
+        show_pane "No versions found"
+        _wait_return
         return 1
     fi
-    _input="$(( 10#${_input} ))"
 
-    local _pick="${_ord[$((_input - 1))]}"
-    # The record is "source|version|filename|url"; the filename is already
-    # part of the URL, so it is parsed into _ and discarded.
-    local _want_src="" _want_ver="" _want_url=""
-    IFS='|' read -r _want_src _want_ver _ _want_url <<< "${_pick}"
-
-    # ---- 5. copy the URL and leave ----------------------------------------
-    # This action is a BROWSER. It never installs: installing from here would
-    # hide the branch check and the download prompt that the installer owns.
-    # The URL is printed unconditionally and OSC 52 is only a bonus, so a
-    # terminal that ignores the sequence still gets the URL on screen.
+    # ---- 4. a static browser, then back to the menu ------------------------
+    # No selection prompt and no OSC 52 any more. The pane is ordinary text
+    # in an ordinary terminal, so the URL line can be selected with the mouse
+    # and copied like any other output - which is why every URL is on a line
+    # of its own, with no table borders or padding around it.
+    add_output_line "[INFO] You can select and copy the URLs directly from the logs above."
+    add_output_line "[INFO] Install one with Option 2 -> 3) Enter Custom URL."
     add_output_line ""
-
-    # OSC 52: -w 0 is REQUIRED. base64 wraps at 76 columns by default and a
-    # wrapped payload is silently discarded by most terminals, which looks
-    # exactly like "clipboard not supported". The URL is printed regardless,
-    # so a terminal that ignores the sequence still gets a usable answer.
-    # The payload is the URL and NOTHING else. It is built from ${_want_url}
-    # only - not from a menu label, not from a log line - so what the
-    # terminal receives can be decoded back into exactly the download link.
-    local _encoded="" _payload=""
-    _payload="${_want_url}"
-    if command -v base64 >/dev/null 2>&1 && [[ -n "${_payload}" ]]; then
-        _encoded="$(printf '%s' "${_payload}" | base64 -w 0 2>/dev/null)" || _encoded=""
-    fi
-    # Guard against a truncated or empty encoding: a wrapped payload is
-    # discarded by terminals, which looks identical to "unsupported".
-    if [[ -n "${_encoded}" ]]; then
-        case "${_encoded}" in
-            *[[:space:]]*) _encoded="" ;;   # whitespace means it wrapped
-        esac
-    fi
-    if [[ -n "${_encoded}" ]]; then
-        printf '\033]52;c;%s\a' "${_encoded}" 2>/dev/null >/dev/tty || true
-    fi
-    # PuTTY (and many other terminals) do not implement OSC 52 at all, so
-    # for those users the clipboard is NEVER filled. The URL is therefore
-    # written to a file as well, and the pane says exactly how to read it.
-    local _urlfile=""
-    _urlfile="${AGENT_DIR:-/root/agent}/last_url.txt"
-    if mkdir -p "${_urlfile%/*}" 2>/dev/null; then
-        printf '%s\n' "${_want_url}" > "${_urlfile}" 2>/dev/null || _urlfile=""
-    fi
-
-    # Instant return: the action ends here, with no extra prompt between the
-    # selection and the menu.
-    #
-    # The URL gets its OWN line, with nothing before it and nothing after it.
-    # PuTTY does not implement OSC 52, so for those users the clipboard is
-    # never filled and this line is the whole feature - a URL surrounded by
-    # text cannot be selected with a double-click. The hint tells them so.
-    add_output_line "[OK] Selected ${_want_ver} (${_want_src})."
-    add_output_line "[INFO] URL copied to clipboard (OSC 52)."
-    add_output_line "[INFO] If the clipboard is empty, copy this URL manually:"
-    add_output_line "${_want_url}"
-    if [[ -n "${_urlfile}" ]]; then
-        add_output_line "[INFO] Terminal does not support clipboard. URL saved to ${_urlfile}."
-        add_output_line "[INFO] Run: cat ${_urlfile} to copy it manually."
-    fi
-    add_output_line "[INFO] Install it with Option 2 -> 3) Enter Custom URL."
-    show_pane "URL copied"
+    show_pane "Available versions"
+    _wait_return
     return 0
 }
 

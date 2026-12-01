@@ -5,6 +5,24 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Changed
+
+- **Option 1 is a static browser now: no prompt, no clipboard, no file.**
+  Every package is printed as its own block with the full URL on a separate
+  line, so it can be selected with the mouse in the Execution pane and copied
+  like any other text:
+
+  ```
+  --- Official Mirror ---
+  [1] 14.3.0.14
+      URL: https://dl.icewarp.com/.../IceWarpServer-14.3.0.14_RHEL9_x64.tar.gz
+  ```
+
+  The numbering, the selection prompt, the OSC 52 write and the
+  `last_url.txt` fallback are all gone. After the tables the pane says
+  `[INFO] You can select and copy the URLs directly from the logs above.` and
+  waits for Enter or `0` before returning to the menu.
+
 ### Fixed
 
 - **Option 2 no longer trusts any local package URL.** A `VERSION` that
