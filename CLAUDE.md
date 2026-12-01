@@ -355,6 +355,31 @@ transaction. The rules below are invariants, not preferences.
 - **Peer detection refuses to guess.** Bracketed IPv6 is unwrapped; with more
   than one established SSH session the function returns nothing and the
   operator is asked. Every candidate passes `_is_ip_addr` first.
+- **The watchdog restores from MANIFEST, never a fixed list.** A hardcoded
+  list silently omitted `rules.legacy.v6`, so that backend was never restored
+  while success was reported. Unknown manifest entries are rejected, every
+  listed file is verified before anything is applied, and each file goes
+  through its own backend's restore binary.
+- **An SSH check requires TCP.** Testing the destination port without the
+  protocol let a UDP `ACCEPT` on 22 pass. `_fw_rule_matches` tests chain,
+  verdict, protocol and port as separate tokens; substring matching cannot
+  distinguish `22` from `2222` or a `DROP` from an `ACCEPT`.
+- **A supplied peer must be verified, not warned about.** A missing
+  `INPUT ACCEPT` for the management source now FAILS, per address family.
+- **`csf.conf` rollback uses ONE authoritative snapshot**, restored atomically
+  and compared byte-for-byte. `.agent-bak` is never a fallback: it can hold a
+  partial write.
+- **A confirmation that cannot be persisted is a FAILURE**, not a warning: an
+  unconfirmed watchdog restores the old rules, so reporting success would be a
+  lie. The deadline is monotonic (`SECONDS`) with one final decision, and the
+  rollback claim is token-scoped so a stale claim is taken over, not honoured.
+- **`systemd-run` startup is proven by `ActiveState=active` AND a non-zero
+  `MainPID`.** `list-units` also lists exited units, so it proves nothing. No
+  provable mode means no reload: `configure_csf` aborts before `csf -r`.
+- **Backend coverage is bounded and stated.** Captured/restored: `rules.v4`,
+  `rules.v6`, `rules.legacy.v4`, `rules.legacy.v6`, `csf.conf`. Outside the
+  contract: native nftables rulesets, tables owned by other tools, conntrack
+  state. Never claim complete firewall rollback.
 
 **Reverse proxy — plain and minimal, but over TLS.** Nginx terminates TLS for
 the client and proxies to IceWarp's **TLS** port on loopback, so IceWarp sees a

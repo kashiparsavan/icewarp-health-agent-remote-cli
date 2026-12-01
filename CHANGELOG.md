@@ -7,6 +7,36 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- **Watchdog restore is manifest-driven.** `restore_rules()` used a hardcoded
+  list that omitted `rules.legacy.v6`, so a legacy IPv6 table was never
+  restored while success was reported. It now reads `MANIFEST`, rejects unknown
+  entries, verifies every listed file before applying anything, and restores
+  each file through the binary of its own backend.
+- **Verification requires TCP.** A UDP `ACCEPT` on port 22 satisfied the SSH
+  check because the protocol was never tested. `_fw_rule_matches` now tests the
+  chain, verdict, protocol and port as separate tokens, so `--dport 22` cannot
+  be satisfied by `2222` and a `DROP` is never an accept.
+- **A supplied peer is a requirement.** `_fw_verify_access` printed a warning
+  when the management source had no `INPUT ACCEPT`; it now fails, per address
+  family, with token-exact matching so `10.0.0.1` cannot match `10.0.0.10`.
+- **`csf.conf` rollback takes one authoritative snapshot.** The several-backup
+  loop could overwrite the original with a later copy. One source is now
+  required, restored atomically and verified byte-for-byte with `cmp`, with
+  mode and owner preserved. The failure path no longer prefers `.agent-bak`,
+  which may hold a partial write.
+- **A failed confirmation is fatal.** Its result was ignored, so a failed
+  confirm still printed success while the watchdog restored. The confirmation
+  is now written atomically, read back and checked; the deadline runs on
+  `SECONDS` with one final decision, and the rollback claim is token-scoped so
+  a stale claim from a crashed run is taken over rather than deadlocking.
+- **systemd startup is proven.** `list-units` lists units that already exited,
+  so it proved nothing. The check requires `ActiveState=active` **and** a
+  non-zero `MainPID`; if no mode can be proven the arm fails and
+  `configure_csf` aborts **before** `csf -r`, keeping the snapshot.
+- **Backend coverage is stated.** Captured and restored: `rules.v4`,
+  `rules.v6`, `rules.legacy.v4`, `rules.legacy.v6`, `csf.conf`. **Not**
+  covered: native nftables rulesets, tables owned by other tools, and conntrack
+  state. No `nft flush ruleset` is issued and no complete rollback is claimed.
 **Corrective pass on the CSF safety layer (`737e021`).** The first version
 looked like a rollback and was not one in the case that matters.
 
