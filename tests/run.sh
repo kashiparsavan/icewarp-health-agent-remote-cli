@@ -91,6 +91,7 @@ for f in \
     "$TESTS_DIR"/firewall/verify_test.sh \
     "$TESTS_DIR"/firewall/watch_lifecycle_test.sh \
     "$TESTS_DIR"/firewall/lock_test.sh \
+    "$TESTS_DIR"/firewall/lock_lifecycle_test.sh \
     "$TESTS_DIR"/firewall/snapshot_test.sh \
     "$TESTS_DIR"/firewall/rollback_coordination_test.sh \
     "$TESTS_DIR"/legacy/*_test.sh

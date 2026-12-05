@@ -378,6 +378,20 @@ transaction. The rules below are invariants, not preferences.
   persistent lock file and is released when the holder dies, which also removes
   stale-lock recovery. `mkdir` remains as an atomic fallback, and the lock
   records token, pid and start time. Only the owner may release it.
+- **A lock is re-entrant for its OWN execution, and the lock file is
+  APPEND-opened.** `configure_csf` takes the slot and then arms the watchdog on
+  the same `active.lock`; opening it with `>` truncated the owner line of a lock
+  the same run already held, and the failed `flock` then aborted the run as
+  "another execution". Re-entry is now answered from an in-process registry
+  BEFORE any file is opened, the identity is written only after the kernel
+  grant, and an EMPTY owner line means "held, identity unknown" - never "free".
+- **`active.lock` and `restore.lock` are PERSISTENT and are never unlinked.**
+  Not by cleanup, not when empty, and not to resolve contention: unlinking a
+  flock target lets a second process lock a fresh inode while the first still
+  holds the old one. `_fw_lock_release` removes only a mkdir DIRECTORY, only for
+  its own token. `latest` is a pointer, overwritten per arm and never deleted;
+  it carries no decision weight. Reaping removes a live watchdog's state or a
+  snapshot it still references under no circumstances.
 - **Verification walks the chain.** `_fw_input_verdict` evaluates one packet -
   proto=tcp, dport, source, state=NEW - in rule order, following user chains and
   the chain policy, so an earlier `DROP`, a `REJECT`, or a jump into a dropping

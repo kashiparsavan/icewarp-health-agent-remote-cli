@@ -6596,6 +6596,17 @@ _fw_verify_access() {
 #   restored marker, logs, unit name and pid. Nothing is shared, so no run can
 #   be cancelled, resurrected or silenced by the leftovers of another. The only
 #   cross-execution objects are "active.lock" (which serialises two concurrent
+#   configure attempts), "restore.lock" (the host-wide rollback exclusion) and
+#   "latest" (a pointer for the operator, never read by a decision).
+#
+#   RETENTION - the two lock files are PERSISTENT and are NEVER unlinked, not
+#   by cleanup, not when empty, and not to resolve contention: unlinking a
+#   flock target lets a second process lock a fresh inode and breaks exclusion.
+#   "latest" is overwritten by every arm and is intentionally never removed,
+#   so an operator can always see which execution last armed a watchdog. It
+#   carries no decision weight.
+#
+#   OLD COMMENT FOLLOWS
 #   configure attempts) and "latest" (a pointer for the operator, never read by
 #   a decision).
 #
@@ -6630,13 +6641,45 @@ _fw_watch_dir() {
 
 # _fw_lock_owner <lockpath> - print "token pid started" for the current holder.
 #
-# Informational only. Exclusions is enforced by the kernel (flock) or by the
-# existence of the lock directory (fallback), never by this file.
+# INFORMATIONAL ONLY. Exclusion is the kernel's (flock) or the directory's
+# (mkdir fallback), never this line. Two consequences are relied on everywhere:
+#
+#   * an EMPTY owner line means "held, identity not recorded yet" - it NEVER
+#     means "free". Only a successful flock/mkdir proves a lock is free.
+#   * the line is written AFTER the lock is held, so it can only ever lag the
+#     truth by the length of one printf.
 _fw_lock_owner() {
     local _f="$1"
     [[ -f "${_f}" ]] && { head -n 1 "${_f}" 2>/dev/null; return 0; }
     [[ -f "${_f}/owner" ]] && { head -n 1 "${_f}/owner" 2>/dev/null; return 0; }
     return 0
+}
+
+# In-process registry of the locks THIS shell holds:
+#     FW_LOCK_FDS[<path>]    = file descriptor (flock mode only)
+#     FW_LOCK_TOKENS[<path>] = the token it was taken under
+#
+# It is consulted BEFORE any file is opened, and that ordering is the fix for
+# a real defect: configure_csf takes the single-configure slot and then arms
+# the watchdog, both on active.lock. The second call used to re-open the lock
+# file in TRUNCATE mode, which wiped the owner line of a lock this very
+# execution already held, and the failed flock then reported "Another
+# Configure CSF run is still active" - aborting a run that was healthy.
+# "declare -g" is required, not cosmetic: bootstrap.sh is SOURCED from inside
+# a function by the test harness (and by any caller that does the same), and a
+# plain "declare -A" there creates FUNCTION-LOCAL arrays that vanish on
+# return, after which the subscripts are evaluated arithmetically and a path
+# like ".../restore.lock" raises "arithmetic syntax error".
+if ! declare -p FW_LOCK_FDS >/dev/null 2>&1; then
+    declare -gA FW_LOCK_FDS=()
+    declare -gA FW_LOCK_TOKENS=()
+fi
+
+# _fw_lock_held_by_me <lockpath> - does THIS shell currently hold this path?
+_fw_lock_held_by_me() {
+    local _lf="$1"
+    [[ -n "${_lf}" ]] || return 1
+    [[ -n "${FW_LOCK_TOKENS[${_lf}]:-}" ]]
 }
 
 # _fw_lock_acquire <lockpath> <token> [max-age-seconds]
@@ -6663,21 +6706,40 @@ _fw_lock_acquire() {
     local _lf="$1" _tok="$2" _max="${3:-900}" _try=0 _fd="" _empty=0
     local _own="" _otok="" _opid="" _ostart="" _now=0 _age=0
     [[ -n "${_lf}" && -n "${_tok}" ]] || return 1
+
+    # ---- RE-ENTRY FIRST, BEFORE ANY FILE IS OPENED ----------------------
+    # A second acquisition by the SAME execution is a supported case, not an
+    # error, and it must not touch the lock file at all. Returning here keeps
+    # the descriptor and the owner line exactly as the first call left them.
+    if _fw_lock_held_by_me "${_lf}"; then
+        if [[ "${FW_LOCK_TOKENS[${_lf}]:-}" == "${_tok}" ]]; then
+            return 2
+        fi
+        # This shell holds the path under a DIFFERENT token. Two live owners
+        # in one process is a programming error: refuse rather than pretend.
+        return 1
+    fi
+
     mkdir -p "$(dirname "${_lf}")" 2>/dev/null || true
 
     if command -v flock >/dev/null 2>&1; then
-        exec {_fd}>"${_lf}" 2>/dev/null || return 1
+        # APPEND, never truncate. A FAILED attempt must leave the current
+        # holder's identity readable - truncate-open destroyed it, and that
+        # is what made a healthy run reject itself.
+        exec {_fd}>>"${_lf}" 2>/dev/null || return 1
         if flock -n "${_fd}" 2>/dev/null; then
+            # Only now, with the kernel lock held, is the identity written.
             printf '%s %s %s\n' "${_tok}" "$$" "$(date +%s 2>/dev/null || echo 0)" \
                 > "${_lf}" 2>/dev/null
-            FW_LOCK_FD="${_fd}"
+            FW_LOCK_FDS["${_lf}"]="${_fd}"
+            FW_LOCK_TOKENS["${_lf}"]="${_tok}"
             return 0
         fi
         exec {_fd}>&- 2>/dev/null || true
-        # The kernel refused it, so somebody holds it. Report who, and let a
-        # duplicate of the SAME execution recognise itself.
+        # The kernel refused it, so somebody holds it. An EMPTY owner line is
+        # "held, identity unknown", NOT "free": report it as held.
         _own="$(_fw_lock_owner "${_lf}")"
-        _otok=""; _opid=""; _ostart=""
+        _otok=""
         [[ -n "${_own}" ]] && read -r _otok _opid _ostart <<< "${_own}"
         [[ "${_otok}" == "${_tok}" ]] && return 2
         return 1
@@ -6687,6 +6749,9 @@ _fw_lock_acquire() {
         if mkdir "${_lf}" 2>/dev/null; then
             printf '%s %s %s\n' "${_tok}" "$$" "$(date +%s 2>/dev/null || echo 0)" \
                 > "${_lf}/owner" 2>/dev/null
+            # No descriptor in this mode, but the token still registers the
+            # hold so re-entry is recognised exactly as it is under flock.
+            FW_LOCK_TOKENS["${_lf}"]="${_tok}"
             return 0
         fi
 
@@ -6718,10 +6783,10 @@ _fw_lock_acquire() {
 
         # Stale directory: ONE process must win the takeover. The rename is
         # atomic, so only the winner may continue to mkdir; a loser that also
-        # mkdir-ed would give two holders of the same lock, which is exactly
-        # the race this code exists to prevent.
-        if mv "${_lf}" "${_lf}.stale.$" 2>/dev/null; then
-            rm -rf "${_lf}.stale.$" 2>/dev/null || true
+        # mkdir-ed would give two holders of the same lock. The suffix carries
+        # THIS pid - a shared literal name let two processes collide on it.
+        if mv "${_lf}" "${_lf}.stale.$$" 2>/dev/null; then
+            rm -rf "${_lf}.stale.$$" 2>/dev/null || true
         else
             sleep 0.1 2>/dev/null || sleep 1
         fi
@@ -6730,21 +6795,51 @@ _fw_lock_acquire() {
     return 1
 }
 
-# _fw_lock_release <lockpath> <token> - release only if this token owns it.
+# _fw_lock_release <lockpath> <token> - release ONLY what this shell acquired.
+#
+# rc 0 released (or nothing to release), 1 the token is not the one holding it.
 _fw_lock_release() {
-    local _lf="$1" _tok="$2" _own="" _otok="" _opid="" _ostart=""
+    local _lf="$1" _tok="$2" _own="" _otok="" _opid="" _ostart="" _fd=""
     [[ -n "${_lf}" ]] || return 0
-    if [[ -n "${FW_LOCK_FD:-}" ]]; then
-        flock -u "${FW_LOCK_FD}" 2>/dev/null || true
-        exec {FW_LOCK_FD}>&- 2>/dev/null || true
-        FW_LOCK_FD=""
+
+    # ---- held through a registered descriptor ---------------------------
+    if _fw_lock_held_by_me "${_lf}"; then
+        if [[ -n "${_tok}" && "${FW_LOCK_TOKENS[${_lf}]:-}" != "${_tok}" ]]; then
+            # NOT our token: releasing would hand someone else's lock away.
+            return 1
+        fi
+        _fd="${FW_LOCK_FDS[${_lf}]:-}"
+        if [[ -n "${_fd}" ]]; then
+            # flock mode: closing the descriptor is the release.
+            flock -u "${_fd}" 2>/dev/null || true
+            exec {_fd}>&- 2>/dev/null || true
+        elif [[ -d "${_lf}" ]]; then
+            # mkdir fallback: the DIRECTORY is the lock, so removing it is
+            # the release. Only reached for a directory this shell owns.
+            rm -rf "${_lf}" 2>/dev/null || true
+        fi
+        unset "FW_LOCK_FDS[${_lf}]" 2>/dev/null || true
+        unset "FW_LOCK_TOKENS[${_lf}]" 2>/dev/null || true
+        # The lock FILE stays. Unlinking a flock target lets the next process
+        # lock a fresh inode while this one still holds the old one, which is
+        # exactly how two holders appear.
         return 0
     fi
+
+    # ---- not held through a descriptor ----------------------------------
+    # A REGULAR FILE here is a flock target owned by another process. It is
+    # never removed - not even when empty, and not to "resolve contention" -
+    # and the attempt is REPORTED as not-ours rather than silently "done".
+    [[ -e "${_lf}" ]] || return 0
+    [[ -d "${_lf}" ]] || return 1
+
     _own="$(_fw_lock_owner "${_lf}")"
+    _otok=""
     [[ -n "${_own}" ]] && read -r _otok _opid _ostart <<< "${_own}"
-    if [[ -n "${_tok}" && "${_otok}" == "${_tok}" ]]; then
-        rm -rf "${_lf}" 2>/dev/null
-    fi
+    # An empty owner line is NOT a free lock: leave it for its owner.
+    [[ -z "${_otok}" ]] && return 1
+    [[ -n "${_tok}" && "${_otok}" != "${_tok}" ]] && return 1
+    rm -rf "${_lf}" 2>/dev/null
     return 0
 }
 
@@ -6836,7 +6931,7 @@ _fw_watch_arm() {
         add_output_line "[INFO]   $(_fw_watch_live_elsewhere)"
         add_output_line "[INFO] Arming a second watcher would give two processes the rollback."
         add_output_line "[INFO] Wait for it to finish, or stop it: systemctl stop <unit>"
-        _fw_lock_release "${_root}/active.lock" "arm-$"
+        _fw_lock_release "${_root}/active.lock" "arm-$$"
         return 1
     fi
 
@@ -6911,7 +7006,9 @@ lock_owner() {
 lock_acquire() {
     local own otok opid ostart now age tries=0 empty=0 fd=""
     if command -v flock >/dev/null 2>&1; then
-        exec {fd}>"${lock}" 2>/dev/null || return 1
+        # APPEND, never truncate: a FAILED attempt must leave the current
+        # holder's identity readable instead of wiping it.
+        exec {fd}>>"${lock}" 2>/dev/null || return 1
         if flock -n "${fd}" 2>/dev/null; then
             printf '%s %s %s\n' "${token}" "$$" "$(date +%s 2>/dev/null || echo 0)" \
                 > "${lock}" 2>/dev/null
@@ -6962,6 +7059,8 @@ lock_acquire() {
         fi
         # Only the winner of the atomic rename may retry mkdir: a loser that
         # also acquired would put two restorers on one table.
+        # The suffix carries THIS pid: a shared literal name let two
+        # processes rename onto the same path and collide.
         if mv "${lock}" "${lock}.stale.$" 2>/dev/null; then
             log "took over a stale rollback lock (token=[${otok}] pid=[${opid}] age=${age}s)"
             rm -rf "${lock}.stale.$" 2>/dev/null || true
@@ -6984,8 +7083,12 @@ lock_release() {
         LOCK_FD=""
         return 0
     fi
+    # Only a mkdir DIRECTORY may be removed here. A regular file is a flock
+    # target: unlinking it would let the next process lock a fresh inode.
+    [ -d "${lock}" ] || return 0
     own="$(lock_owner)"
     [ -n "${own}" ] && set -- ${own} && otok="$1"
+    [ -n "${otok}" ] || return 1
     [ "${otok}" = "${token}" ] && rm -rf "${lock}" 2>/dev/null
     return 0
 }
@@ -7975,9 +8078,16 @@ _fw_watch_claim() {
             add_output_line "[INFO]   $(_fw_lock_owner "${_root}/active.lock")"
             add_output_line "[INFO] Wait for it to finish. If that process is gone, remove:"
             add_output_line "[INFO]   ${_root}/active.lock"
+            # Do NOT touch active.id: it belongs to the execution that really
+            # owns the slot, and this process does not.
             return 1
             ;;
     esac
+
+    # THE SLOT IS OURS, so any active.id still on disk belongs to an execution
+    # that no longer holds it. Replacing it recovers a stale pointer WITHOUT
+    # unlinking the lock itself - the inode must survive so that exclusion
+    # keeps working across runs.
     printf '%s\n' "${_id}" > "${_root}/active.id" 2>/dev/null
     return 0
 }
@@ -7989,18 +8099,38 @@ _fw_watch_claim() {
 # ever, so the newest five are kept and the rest removed AFTER a run has
 # conclusively finished.
 _fw_snapshot_reap() {
-    local _base="" _d="" _keep=5 _i=0 _n=0
-    local -a _all=()
+    local _base="" _root="" _d="" _s="" _keep=5 _i=0 _n=0
+    local -a _all=() _busy=() _cand=()
     _base="$(_fw_snapshot_dir)"
     [[ -d "${_base}" ]] || return 0
 
+    # A snapshot is PROTECTED while any execution that has not finished still
+    # points at it: deleting it would leave a watchdog armed with nothing to
+    # restore from, which is the one guarantee this layer exists to keep.
+    _root="$(_fw_watch_root)"
+    if [[ -d "${_root}" ]]; then
+        while IFS= read -r _d; do
+            [[ -n "${_d}" && -d "${_d}" ]] || continue
+            [[ -f "${_d}/ended" ]] && continue
+            _s="$(cat "${_d}/watch.snapshot" 2>/dev/null)"
+            [[ -n "${_s}" ]] && _busy+=("${_s%/}")
+        done < <(find "${_root}" -mindepth 1 -maxdepth 1 -type d -name '*-*-*' 2>/dev/null)
+    fi
+
     while IFS= read -r _d; do
-        [[ -n "${_d}" && -d "${_d}" ]] && _all+=("${_d}")
+        [[ -n "${_d}" && -d "${_d}" ]] || continue
+        local _skip=0 _b=""
+        for _b in "${_busy[@]:-}"; do
+            [[ -n "${_b}" && "${_d}" == "${_b}" ]] && { _skip=1; break; }
+        done
+        (( _skip == 0 )) && _cand+=("${_d}")
     done < <(find "${_base}" -mindepth 1 -maxdepth 1 -type d -name 'pre-*' 2>/dev/null | sort)
 
+    _all=("${_cand[@]:-}")
     _n=${#_all[@]}
     (( _n > _keep )) || return 0
     for (( _i = 0; _i < _n - _keep; _i++ )); do
+        [[ -n "${_all[_i]}" ]] || continue
         rm -rf "${_all[_i]}" 2>/dev/null
     done
     return 0
@@ -8084,7 +8214,7 @@ configure_csf() {
     FW_WATCH_DIR=""
     FW_WATCH_TOKEN=""
     FW_WATCH_MODE=""
-    local _wid="" _snap="" _wdir="" _slot="arm-$"
+    local _wid="" _snap="" _wdir="" _slot="arm-$$"
     _wid="$(_fw_watch_new_id)"
     if ! _fw_watch_claim "${_wid}"; then
         show_pane "Failed"

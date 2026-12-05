@@ -68,4 +68,33 @@ sandbox_make_snapshot() {
     return 0
 }
 
+# sandbox_flock_shim <always-ok|always-deny>
+#
+# Puts a stand-in "flock" first on PATH so the flock CODE PATH runs even on a
+# host without util-linux flock (Git bash on Windows has none). The shim does
+# not provide real exclusion - the mutual-exclusion cases use real processes -
+# it exists to exercise the file handling: append-vs-truncate open, the
+# in-process re-entry registry, and owner-metadata preservation.
+sandbox_flock_shim() {
+    local mode="$1"
+    mkdir -p "$SANDBOX/shim" || return 1
+    case "$mode" in
+        always-ok)
+            printf '#!/bin/sh\n[ "$1" = "-u" ] && exit 0\nexit 0\n' > "$SANDBOX/shim/flock" ;;
+        always-deny)
+            printf '#!/bin/sh\nexit 1\n' > "$SANDBOX/shim/flock" ;;
+        *) return 1 ;;
+    esac
+    chmod +x "$SANDBOX/shim/flock" || return 1
+    PATH="$SANDBOX/shim:$PATH"
+    export PATH
+    return 0
+}
+
+sandbox_flock_unshim() {
+    PATH="$(printf '%s' "$PATH" | tr ':' '\n' | grep -v "$SANDBOX/shim" | paste -sd: -)"
+    export PATH
+    return 0
+}
+
 sandbox_destroy() { [[ -n "${SANDBOX:-}" && -d "$SANDBOX" ]] && rm -rf "$SANDBOX"; return 0; }

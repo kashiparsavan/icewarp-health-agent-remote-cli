@@ -5,6 +5,48 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed (lock lifecycle - re-entrant acquisition and persistent lock inodes)
+
+- **A healthy run could reject itself as "Another Configure CSF run is still
+  active".** `configure_csf` takes the single-configure slot and then arms the
+  watchdog, both on `active.lock`. The second acquisition re-opened the lock
+  file in TRUNCATE mode, wiping the owner line of a lock that same execution
+  already held; the failed `flock` then reported the lock as somebody else's
+  and aborted watchdog startup. The lock file is now opened in APPEND mode,
+  the holder identity is written only after the kernel grant, and re-entry is
+  recognised from an in-process registry consulted BEFORE any file is opened,
+  so the second call cannot touch the lock at all.
+- **Owner metadata is never truncated by a failed acquisition.** A refused
+  `flock` now leaves the current holder's identity readable instead of
+  blanking it, and an EMPTY owner line is treated as "held, identity unknown",
+  never as "free".
+- **The lock files are persistent.** `_fw_lock_release` removed the lock path
+  whenever it looked owned, which for a regular file meant unlinking a flock
+  target - the documented way to hand one lock to two processes. It now only
+  removes a mkdir DIRECTORY, only for its own token, and never a regular file.
+  `active.lock` and `restore.lock` are never unlinked by any path, including
+  cleanup.
+- **Malformed lock tokens.** Several call sites carried `"arm-$"` instead of
+  `"arm-$"`, and the stale-takeover rename used `".stale.$"` instead of
+  `".stale.$"`, so two processes could collide on the same takeover path.
+  All six sites are corrected.
+- **Snapshots a live watchdog still needs are no longer reaped.**
+  `_fw_snapshot_reap` trimmed the oldest directories without checking whether
+  an unfinished execution still pointed at one, which could leave a watchdog
+  armed with nothing to restore from.
+- **A stale `active.id` is replaced, not the lock.** Claiming the slot now
+  overwrites a pointer left by an execution that no longer holds it, while the
+  lock inode survives.
+
+### Added
+
+- `tests/firewall/lock_lifecycle_test.sh` - 28 cases covering first
+  acquisition, re-entry after claim, rejection of another execution,
+  non-truncation on a refused acquisition, empty-file ownership, owner-only
+  release, cleanup preserving both lock files, preservation of a live
+  watchdog's state and snapshot, reaping of finished state, and stale
+  `active.id` recovery. The flock branch is exercised through a shim where
+  util-linux flock is absent.
 ### Fixed (fifth corrective pass - watchdog lifecycle, atomic lock, semantics)
 
 - **Every watchdog execution now owns its state.** One shared state directory
